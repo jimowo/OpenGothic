@@ -1,4 +1,13 @@
 #include "mainwindow.h"
+#ifdef RGDS
+#include "rgds.h"
+#include "assistant.h"
+#include "world/objects/item.h"
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <sys/resource.h>
+#endif
 
 #include <Tempest/Except>
 #include <Tempest/Painter>
@@ -16,6 +25,9 @@
 #include "ui/videowidget.h"
 
 #include "utils/mouseutil.h"
+#ifdef RGDS
+#include "utils/fileutil.h"
+#endif
 #include "utils/string_frm.h"
 #include "world/triggers/abstracttrigger.h"
 #include "world/objects/npc.h"
@@ -30,7 +42,14 @@
 using namespace Tempest;
 
 MainWindow::MainWindow(Device& device)
-  : Window(Maximized),device(device),swapchain(device,hwnd()),
+  : Window(Maximized),device(device),
+#ifdef RGDS
+    output(device.attachment(TextureFormat::RGBA8,640,480)),
+
+    pixels(640*480),
+#else
+    swapchain(device,hwnd()),
+#endif
     atlas(device),rootMenu(keycodec),inventory(keycodec),
     dialogs(inventory),document(keycodec),
     console(*this),
@@ -38,6 +57,14 @@ MainWindow::MainWindow(Device& device)
     mobileUi(player),
 #endif
     player(dialogs,inventory) {
+#ifdef RGDS
+  if(auto* assistant = RgdsApi::assistant()) {
+    if(!assistant->init(Resources::getFileData("font.bin"),Resources::getFileData("theme.bin")))
+      Log::e("RGDS assistant resources unavailable");
+    }
+  for(auto& buffer:readback)
+    buffer = device.ssbo(BufferHeap::Readback,Uninitialized,pixels.size()*sizeof(uint32_t));
+#endif
   Gothic::inst().onSettingsChanged.bind(this,&MainWindow::onSettings);
   onSettings();
 
@@ -115,6 +142,16 @@ MainWindow::MainWindow(Device& device)
   }
 
 MainWindow::~MainWindow() {
+#ifdef RGDS
+  if(presenter.joinable()) {
+    {
+    std::lock_guard lock(presentMutex);
+    stopping = true;
+    }
+    presentWake.notify_one();
+    presenter.join();
+    }
+#endif
   GameMusic::inst().stopMusic();
   Gothic::inst().cancelLoading();
   device.waitIdle();
@@ -295,9 +332,11 @@ void MainWindow::paintEvent(PaintEvent& event) {
 void MainWindow::resizeEvent(SizeEvent&) {
   for(auto& i:fence)
     i.wait();
+ #ifndef RGDS
   swapchain.reset();
+ #endif
   if(auto camera = Gothic::inst().camera())
-    camera->setViewport(swapchain.w(),swapchain.h());
+    camera->setViewport(uint32_t(w()),uint32_t(h()));
 
   if(SystemApi::isFullscreen(hwnd())) {
     setCursorPosition(Point(w()/2,h()/2));
@@ -418,6 +457,18 @@ void MainWindow::mouseWheelEvent(MouseEvent &event) {
   }
 
 void MainWindow::keyDownEvent(KeyEvent &event) {
+#ifdef RGDS
+  if(Gothic::inst().checkLoading()!=Gothic::LoadState::Idle) {
+    event.accept();
+    return;
+    }
+  if(event.key==Event::K_LControl && (rootMenu.isActive() || dialogs.isActive() || inventory.isActive())) {
+    KeyEvent confirm(Event::K_Return);
+    keyDownEvent(confirm);
+    event.accept();
+    return;
+    }
+#endif
   if(video.isActive()){
     event.accept();
     video.keyDownEvent(event);
@@ -478,7 +529,7 @@ void MainWindow::keyDownEvent(KeyEvent &event) {
   player.onKeyPressed(act,event.key,mapping);
 
   if(event.key==Event::K_F11) {
-    auto tex = renderer.screenshoot(cmdId, Size(int(swapchain.w()),int(swapchain.h())));
+    auto tex = renderer.screenshoot(cmdId, Size(w(),h()));
     auto pm  = device.readPixels(textureCast<const Texture2d&>(tex));
     pm.save("dbg.png");
     }
@@ -515,6 +566,12 @@ void MainWindow::keyRepeatEvent(KeyEvent& event) {
   }
 
 void MainWindow::keyUpEvent(KeyEvent &event) {
+#ifdef RGDS
+  if(Gothic::inst().checkLoading()!=Gothic::LoadState::Idle) {
+    event.accept();
+    return;
+    }
+#endif
   if(uiKeyUp==&video){
     video.keyUpEvent(event);
     if(event.isAccepted())
@@ -871,7 +928,10 @@ void MainWindow::onMarvinKey() {
           runtimeMode = R_Normal;
         }
       else if(!Gothic::inst().isPause() && useQuickSaveKeys) {
-        Gothic::inst().quickLoad();
+#ifdef RGDS
+        if(FileUtil::exists(u"save_slot_0.sav"))
+#endif
+          Gothic::inst().quickLoad();
         }
       break;
       }
@@ -905,7 +965,11 @@ uint64_t MainWindow::tick() {
     if(st==Gothic::LoadState::FailedLoad)
       rootMenu.setMainMenu();
     if(st==Gothic::LoadState::FailedSave)
+#ifdef RGDS
+      Gothic::inst().onPrint(Resources::localized("unable to write savegame file"));
+#else
       Gothic::inst().onPrint("unable to write savegame file");
+#endif
     if(st!=Gothic::LoadState::Finalize)
       return 0;
     }
@@ -927,8 +991,13 @@ uint64_t MainWindow::tick() {
     return 0;
     }
 
+#ifdef RGDS
+  if(dt>100)
+    dt=100;
+#else
   if(dt>50)
     dt=50;
+#endif
 
   if(runtimeMode==R_Step) {
     runtimeMode = R_Suspended;
@@ -1100,7 +1169,7 @@ void MainWindow::saveGame(std::string_view slot, std::string_view name) {
   if(auto w = Gothic::inst().world(); w!=nullptr && w->currentCs()!=nullptr)
     return;
 
-  auto tex  = renderer.screenshoot(cmdId, Size(int(swapchain.w()),int(swapchain.h())));
+  auto tex  = renderer.screenshoot(cmdId, Size(w(),h()));
   auto lres = Attachment();
 
   static int32_t kThumbW = 800;
@@ -1159,6 +1228,9 @@ void MainWindow::onStartLoading() {
   }
 
 void MainWindow::onWorldLoaded() {
+#ifdef RGDS
+  if(Gothic::inst().world()!=nullptr) Log::i("RGDS world loaded");
+#endif
   dMouse = Point();
 
   if(Gothic::inst().isBenchmarkMode()) {
@@ -1243,6 +1315,122 @@ void MainWindow::setFullscreen(bool fs) {
   setCursorShape(fs ? CursorShape::Hidden : CursorShape::Arrow);
   }
 
+#ifdef RGDS
+void MainWindow::updateAssistant() {
+  auto* assistant = RgdsApi::assistant();
+  if(!assistant)
+    return;
+  auto [index,title] = assistant->takeChoice();
+  if(index>=0 && Gothic::inst().checkLoading()==Gothic::LoadState::Idle)
+    dialogs.assistantSelect(index,title);
+  if(!assistant->due(uint32_t(Application::tickCount())))
+    return;
+  auto& game = Gothic::inst();
+  Rgds::Status s;
+  if(game.checkLoading()!=Gothic::LoadState::Idle) {
+    s.mode = Rgds::Status::Loading;
+    }
+  else if(auto* pl = game.player(); pl && !rootMenu.isActive() && !video.isActive()) {
+    s.mode = inventory.isActive() ? Rgds::Status::Items :
+             document.isActive() ? Rgds::Status::Document :
+             dialogs.isActive() ? Rgds::Status::Dialog : Rgds::Status::Game;
+    const auto time = game.world()->time();
+    char clock[32];
+    std::snprintf(clock,sizeof(clock),"第%d天  %02d:%02d",int(time.day()+1),int(time.hour()),int(time.minute()));
+    s.clock = clock;
+    s.location = Rgds::worldName(game.world()->name());
+    s.level = pl->level();
+    s.health = pl->attribute(ATR_HITPOINTS);
+    s.maxHealth = pl->attribute(ATR_HITPOINTSMAX);
+    s.mana = pl->attribute(ATR_MANA);
+    s.maxMana = pl->attribute(ATR_MANAMAX);
+    s.strength = pl->attribute(ATR_STRENGTH);
+    s.dexterity = pl->attribute(ATR_DEXTERITY);
+    s.learning = pl->learningPoints();
+    s.xp = pl->experience();
+    s.nextXp = pl->experienceNext();
+    s.gold = pl->inventory().goldCount();
+    if(auto focus = player.focus())
+      s.focus = focus.displayName();
+    if(s.mode==Rgds::Status::Dialog)
+      dialogs.assistantDialog(s);
+    if(auto* quests = game.questLog()) {
+      for(size_t i=quests->questCount();i>0;--i) {
+        const auto& q = quests->quest(i-1);
+        if(q.status!=QuestLog::Status::Running || q.section!=QuestLog::Mission)
+          continue;
+        auto& entry = s.quests.emplace_back();
+        entry.name = q.name;
+        for(const auto& message:q.entry) {
+          if(!entry.detail.empty())
+            entry.detail += "\n\n";
+          entry.detail += message;
+          }
+        }
+      }
+    for(auto it=pl->inventory().iterator(Inventory::T_Inventory); it.isValid(); ++it) {
+      auto& item=s.items.emplace_back();
+      item.name=it->displayName();
+      item.detail=(it.isEquipped() ? "装备 " : "× ")+std::to_string(it.count());
+      }
+    }
+  assistant->update(std::move(s));
+  }
+
+void MainWindow::presentFrames() {
+  // Prefer the short scanout copy over the CPU workers when all cores are busy.
+  setpriority(PRIO_PROCESS,0,-4);
+  std::unique_lock lock(presentMutex);
+  for(;;) {
+    presentWake.wait(lock,[&]{ return busy || stopping; });
+    if(!busy)
+      return;
+    lock.unlock();
+    presentFrame(true);
+    lock.lock();
+    busy = false;
+    presentWake.notify_one();
+    }
+  }
+
+void MainWindow::presentFrame(bool overlap) {
+  static std::ofstream trace;
+  static const bool profile = [] {
+    if(auto path = std::getenv("RGDS_PROFILE"))
+      trace.open(path);
+    return trace.is_open();
+    }();
+  const auto& frame = pending;
+  const auto deadline = nextFrame;
+  if(frame.pace) {
+    if(overlap) {
+      // Leave a short margin for the kernel to wake the presenter.
+      std::this_thread::sleep_until(deadline-std::chrono::microseconds(400));
+      while(Clock::now()<deadline) {}
+      }
+    else {
+      std::this_thread::sleep_until(deadline);
+      }
+    }
+  RgdsApi::present(pixels.data(),frame.gameplay);
+  const auto now = Clock::now();
+  if(profile && frame.gameplay) {
+    const auto us = [](auto duration) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+      };
+    trace << us(now.time_since_epoch()) << ' ' << us(frame.logicEnd-frame.started) << ' '
+          << us(frame.animEnd-frame.logicEnd) << ' ' << us(frame.encoded-frame.animEnd) << ' '
+          << us(frame.submitted-frame.encoded) << ' ' << us(frame.waited-frame.submitted) << ' '
+          << us(frame.copied-frame.waited) << ' ' << us(now-frame.copied) << '\n';
+    }
+  nextFrame = now;
+  if(frame.pace && now-deadline<=std::chrono::milliseconds(1))
+    nextFrame = deadline;
+  if(frame.pace)
+    nextFrame += std::chrono::nanoseconds(1000000000/30);
+  }
+#endif
+
 void MainWindow::render(){
   try {
     static uint64_t time=Application::tickCount();
@@ -1266,10 +1454,21 @@ void MainWindow::render(){
       once player position is updated, animation bones(cameraBone in particular) can be updated
       lastly - camera position
       */
+#ifdef RGDS
+    const auto started = Clock::now();
+    static const bool limit = std::getenv("RGDS_UNCAPPED")==nullptr;
+#endif
     const uint64_t dt = tick();
     Gothic::inst().tickGlobalSounds();
+#ifdef RGDS
+    const auto logicEnd = Clock::now();
+#endif
     updateAnimation(dt);
     tickCamera(dt);
+#ifdef RGDS
+    updateAssistant();
+    const auto animEnd = Clock::now();
+#endif
 
     auto& sync = fence[cmdId];
     if(!sync.wait(0)) {
@@ -1279,7 +1478,11 @@ void MainWindow::render(){
       }
     Resources::resetRecycled(cmdId);
 
+#ifdef RGDS
+    auto& backbuf = output;
+#else
     auto& backbuf = swapchain.acquire();
+#endif
 
     if(video.isActive()) {
       video.paint(device,cmdId);
@@ -1304,9 +1507,52 @@ void MainWindow::render(){
     if(Gothic::inst().isMarvinEnabled()) {
       renderer.drawDbgCounters(enc);
       }
+#ifdef RGDS
+    enc.setFramebuffer({});
+    enc.copy(output,0,readback[cmdId],0);
+#endif
     }
+#ifdef RGDS
+    const auto encoded = Clock::now();
+#endif
     sync = device.submit(cmd);
+#ifdef RGDS
+    const auto submitted = Clock::now();
+    frameReady[cmdId] = true;
+    const auto previous = (cmdId+1u)%Resources::MaxFramesInFlight;
+    if(frameReady[previous]) {
+      const bool gameplay = Gothic::inst().isInGame() && !video.isActive() &&
+                            Gothic::inst().checkLoading()==Gothic::LoadState::Idle && !Gothic::inst().isPause();
+      const bool pace = limit && maxFpsInv==0 && gameplay;
+      // Wait for the last scanout copy before overwriting its CPU buffer.
+      std::unique_lock lock(presentMutex);
+      presentWake.wait(lock,[&]{ return !busy; });
+      fence[previous].wait();
+      const auto waited = Clock::now();
+      device.readBytes(readback[previous],pixels.data(),pixels.size()*sizeof(uint32_t));
+      const auto copied = Clock::now();
+      pending = {gameplay, pace, started, logicEnd, animEnd, encoded, submitted, waited, copied};
+      // In light scenes the main thread can sleep until the display deadline.
+      // Smooth the cost over several frames to avoid switching on every spike.
+      cpuTime = pace ? (cpuTime*7+(submitted-started))/8 : Clock::duration{};
+      if(cpuTime<std::chrono::milliseconds(21)) {
+        lock.unlock();
+        presentFrame(false);
+        }
+      else {
+        if(!presenter.joinable())
+          presenter = std::thread(&MainWindow::presentFrames,this);
+        const auto deadline = nextFrame;
+        busy = true;
+        lock.unlock();
+        presentWake.notify_one();
+        // Poll input early so the next simulation can overlap scanout.
+        std::this_thread::sleep_until(deadline-std::chrono::milliseconds(6));
+        }
+      }
+#else
     device.present(swapchain);
+#endif
     cmdId = (cmdId+1u)%Resources::MaxFramesInFlight;
 
     auto t = Application::tickCount();
@@ -1326,7 +1572,9 @@ void MainWindow::render(){
   catch(const Tempest::SwapchainSuboptimal&) {
     Log::e("swapchain is outdated - reset renderer");
     device.waitIdle();
-    swapchain.reset();
+   #ifndef RGDS
+  swapchain.reset();
+ #endif
     }
   }
 

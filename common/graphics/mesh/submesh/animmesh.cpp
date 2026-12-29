@@ -20,7 +20,11 @@ AnimMesh::AnimMesh(const PackedMesh& mesh)
   : bonesCount(countBones(mesh.verticesA.data(),mesh.verticesA.size())) {
   vbo  = Resources::vbo (mesh.verticesA.data(),mesh.verticesA.size());
   ibo  = Resources::ibo (mesh.indices.data(),  mesh.indices.size());
-  ibo8 = Resources::ssbo(mesh.indices8.data(), mesh.indices8.size());
+#ifdef RGDS
+  meshletIndices = PackedMesh::compactIndices(mesh.indices8);
+#else
+  ibo8 = Resources::ssbo(mesh.indices8.data(),mesh.indices8.size());
+#endif
 
   sub.resize(mesh.subMeshes.size());
   for(size_t i=0;i<mesh.subMeshes.size();++i) {

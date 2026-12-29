@@ -13,7 +13,7 @@ layout(push_constant, std140) uniform PushConstant {
   mat4 projInv;
   };
 
-layout(binding  = 0) uniform writeonly image2D result;
+layout(binding = 0, r8) uniform writeonly image2D result;
 layout(binding  = 1, std140) uniform UboScene {
   SceneDesc scene;
   };

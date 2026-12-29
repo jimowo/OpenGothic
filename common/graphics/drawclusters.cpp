@@ -14,11 +14,21 @@ DrawClusters::DrawClusters() {
 DrawClusters::~DrawClusters() {
   }
 
-uint32_t DrawClusters::alloc(const PackedMesh::Cluster* cx, size_t firstMeshlet, size_t meshletCount, uint16_t bucketId, uint16_t commandId) {
+uint32_t DrawClusters::alloc(const PackedMesh::Cluster* cx, size_t firstMeshlet, size_t meshletCount, uint16_t bucketId, uint16_t commandId, bool group) {
   if(commandId==uint16_t(-1))
     return uint32_t(-1);
 
-  const auto ret = implAlloc(meshletCount);
+  const size_t offset = group ? 1 : 0;
+  const auto ret = implAlloc(meshletCount+offset);
+#ifdef RGDS
+  if(group) {
+    auto& parent = clusters[ret];
+    parent = Cluster{};
+    parent.commandId = commandId;
+    parent.bucketId = bucketId;
+    parent.childCount = uint32_t(meshletCount);
+    }
+#endif
   for(size_t i=0; i<meshletCount; ++i) {
     Cluster c;
     c.pos          = cx[i].pos;
@@ -29,11 +39,11 @@ uint32_t DrawClusters::alloc(const PackedMesh::Cluster* cx, size_t firstMeshlet,
     c.meshletCount = 1;
     c.instanceId   = uint32_t(-1);
 
-    clusters[ret+i] = c;
+    clusters[ret+offset+i] = c;
     }
 
   clustersDurty.resize((clusters.size() + 32 - 1)/32);
-  markClusters(ret, meshletCount);
+  markClusters(ret, meshletCount+offset);
   return uint32_t(ret);
   }
 

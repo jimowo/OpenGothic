@@ -127,12 +127,24 @@ vec3 processVertexCommon(out Varyings shOut, in Vertex v, uint bucketId, uint in
   {
     const uvec4 boneId = v.boneId + uvec4(obj.animPtr);
 
+#if defined(RGDS)
+    // Rigid vertices and joints with fewer than four weights only need
+    // the matrices that actually contribute to the skinned position.
+    pos = dpos + (pullMatrix(boneId.x)*vec4(v.pos0,1.0)).xyz*v.weight.x;
+    if(v.weight.y!=0.0)
+      pos += (pullMatrix(boneId.y)*vec4(v.pos1,1.0)).xyz*v.weight.y;
+    if(v.weight.z!=0.0)
+      pos += (pullMatrix(boneId.z)*vec4(v.pos2,1.0)).xyz*v.weight.z;
+    if(v.weight.w!=0.0)
+      pos += (pullMatrix(boneId.w)*vec4(v.pos3,1.0)).xyz*v.weight.w;
+#else
     const vec3  t0 = (pullMatrix(boneId.x)*vec4(v.pos0,1.0)).xyz;
     const vec3  t1 = (pullMatrix(boneId.y)*vec4(v.pos1,1.0)).xyz;
     const vec3  t2 = (pullMatrix(boneId.z)*vec4(v.pos2,1.0)).xyz;
     const vec3  t3 = (pullMatrix(boneId.w)*vec4(v.pos3,1.0)).xyz;
 
     pos = (t0*v.weight.x + t1*v.weight.y + t2*v.weight.z + t3*v.weight.w) + dpos;
+#endif
   }
 #elif (MESH_TYPE==T_OBJ || MESH_TYPE==T_MORPH)
   vec3 dpos = normal*obj.fatness;

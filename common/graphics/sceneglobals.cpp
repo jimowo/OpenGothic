@@ -4,6 +4,14 @@
 #include "graphics/sky/sky.h"
 #include "worldview.h"
 
+#ifdef RGDS
+static constexpr uint8_t firstLayer = SceneGlobals::V_Main;
+static constexpr uint8_t endLayer = SceneGlobals::V_Main+1;
+#else
+static constexpr uint8_t firstLayer = 0;
+static constexpr uint8_t endLayer = SceneGlobals::V_Count;
+#endif
+
 static uint32_t nextPot(uint32_t x) {
   x--;
   x |= x >> 1;
@@ -32,12 +40,12 @@ SceneGlobals::SceneGlobals() {
   vsmPageHiZ  = nullptr;
   vsmDbg      = device.image2d(Tempest::TextureFormat::R32U, 64, 64);
 
-  for(uint8_t lay=0; lay<V_Count; ++lay) {
+  for(uint8_t lay=firstLayer; lay<endLayer; ++lay) {
     uboGlobal[lay] = device.ssbo(nullptr,sizeof(UboGlobal));
     }
 
   for(uint8_t fId=0; fId<Resources::MaxFramesInFlight; ++fId)
-    for(uint8_t lay=0; lay<V_Count; ++lay) {
+    for(uint8_t lay=firstLayer; lay<endLayer; ++lay) {
       uboGlobalPf[fId][lay] = device.ubo(UboGlobal());
       }
   }
@@ -169,8 +177,9 @@ void SceneGlobals::setTime(uint64_t time) {
   }
 
 void SceneGlobals::commitUbo(uint8_t fId) {
-  UboGlobal perView[V_Count];
   uboGlobalPf[fId][V_Main].update(&uboGlobalCpu);
+#ifndef RGDS
+  UboGlobal perView[V_Count];
 
   for(size_t i=V_Shadow0; i<V_Count; ++i) {
     auto& ubo = perView[i];
@@ -185,6 +194,7 @@ void SceneGlobals::commitUbo(uint8_t fId) {
   for(size_t i=0; i<V_Count; ++i) {
     uboGlobalPf[fId][i].update(&perView[i]);
     }
+#endif
   }
 
 void SceneGlobals::prepareGlobals(Tempest::Encoder<Tempest::CommandBuffer>& cmd, uint8_t fId) {
@@ -193,7 +203,7 @@ void SceneGlobals::prepareGlobals(Tempest::Encoder<Tempest::CommandBuffer>& cmd,
   cmd.setDebugMarker("Update globals");
   cmd.setFramebuffer({});
   auto& pso = Shaders::inst().copyBuf;
-  for(uint8_t lay=0; lay<V_Count; ++lay) {
+  for(uint8_t lay=firstLayer; lay<endLayer; ++lay) {
     cmd.setBinding(0, uboGlobal[lay]);
     cmd.setBinding(1, uboGlobalPf[fId][lay]);
     cmd.setPipeline(pso);

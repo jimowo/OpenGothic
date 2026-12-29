@@ -6,6 +6,9 @@
 
 #include "graphics/material.h"
 #include "graphics/bounds.h"
+#ifdef RGDS
+#include "packedmesh.h"
+#endif
 
 #include "resources.h"
 
@@ -49,9 +52,15 @@ class StaticMesh {
 
     Tempest::VertexBuffer<Vertex>   vbo;
     Tempest::IndexBuffer<uint32_t>  ibo;
+#ifdef RGDS
+    std::vector<uint8_t> meshletIndices;
+#endif
     Tempest::StorageBuffer          ibo8;
     MorphAnim                       morph;
 
     std::vector<SubMesh>            sub;
     Bounds                          bbox;
+#ifdef RGDS
+    std::vector<PackedMesh::Cluster> meshletBounds;
+#endif
   };

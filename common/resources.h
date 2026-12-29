@@ -43,7 +43,11 @@ class Resources final {
       };
 
     enum {
+#ifdef RGDS
+      MaxFramesInFlight = 3,
+#else
       MaxFramesInFlight = 2,
+#endif
       ShadowLayers      = 2,
       };
 
@@ -147,6 +151,9 @@ class Resources final {
     static std::unique_ptr<zenkit::Read> getFileBuffer(std::string_view name);
     static auto                      openReader(std::string_view name, std::unique_ptr<zenkit::Read>& read) -> std::unique_ptr<zenkit::ReadArchive>;
     static bool                      hasFile    (std::string_view fname);
+#ifdef RGDS
+    static std::string_view          localized(std::string_view text);
+#endif
 
     static const zenkit::Vfs&        vdfsIndex();
 
@@ -154,6 +161,9 @@ class Resources final {
 
   private:
     static Resources* inst;
+#ifdef RGDS
+    std::map<std::string,std::string,std::less<>> translations;
+#endif
 
     struct Archive {
       std::u16string name;

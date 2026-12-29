@@ -53,8 +53,13 @@ struct VisualObjects::MorphData {
 void VisualObjects::Item::setObjMatrix(const Tempest::Matrix4x4& pos) {
   if(owner!=nullptr) {
     auto& obj = owner->objects[id];
+#ifdef RGDS
+    if(obj.pos==pos)
+      return;
+#else
     if(obj.pos!=pos)
       owner->updateRtAs(id);
+#endif
     obj.pos = pos;
     owner->updateInstance(id);
     }
@@ -166,6 +171,29 @@ void VisualObjects::updateInstance(size_t id, Matrix4x4* pos) {
   d.fatness = obj.fatness*0.5f;
   obj.objInstance.set(&d, 0, sizeof(d));
 
+#ifdef RGDS
+  if(obj.type==DrawCommands::Static && obj.clusterCount>1) {
+    const auto& bounds = obj.bucketId->staticMesh->meshletBounds;
+    const auto& matrix = pos==nullptr ? obj.pos : *pos;
+    float scale = 0.f;
+    for(size_t axis=0; axis<3; ++axis) {
+      const auto& v = matrix[axis];
+      scale = std::max(scale, v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+      }
+    scale = std::sqrt(scale);
+    auto& parent = clustersMem[obj.clusterId];
+    parent.pos = Vec3(matrix[3][0],matrix[3][1],matrix[3][2]);
+    parent.r = (obj.bucketId->staticMesh->bbox.rConservative+std::abs(d.fatness))*scale + obj.bucketId->mat.waveMaxAmplitude;
+    for(uint32_t i=0; i<parent.childCount; ++i) {
+      const auto& local = bounds[obj.iboOff/PackedMesh::MaxInd+i];
+      auto& cluster = clustersMem[obj.clusterId+1+i];
+      cluster.pos = local.pos;
+      matrix.project(cluster.pos);
+      cluster.r = (local.r+std::abs(d.fatness))*scale + obj.bucketId->mat.waveMaxAmplitude;
+      }
+    return;
+    }
+#endif
   auto cId  = obj.clusterId;
   auto npos = Vec3(obj.pos[3][0], obj.pos[3][1], obj.pos[3][2]);
   if(clustersMem[cId].pos != npos) {
@@ -220,7 +248,16 @@ VisualObjects::Item VisualObjects::get(const StaticMesh& mesh, const Material& m
   obj.iboLen    = uint32_t(iboLen);
   obj.bucketId  = bucketsMem.alloc(mat, mesh);
   obj.cmdId     = drawCmd.commandId(mat, obj.type, obj.bucketId.toInt());
-  obj.clusterId = clusterId(*obj.bucketId, iboOff/PackedMesh::MaxInd, iboLen/PackedMesh::MaxInd, obj.bucketId.toInt(), obj.cmdId);
+  const auto first = iboOff/PackedMesh::MaxInd;
+  const auto count = iboLen/PackedMesh::MaxInd;
+#ifdef RGDS
+  if(type==DrawCommands::Static && count>=6 && obj.cmdId!=uint16_t(-1) && first+count<=mesh.meshletBounds.size()) {
+    obj.clusterId = clustersMem.alloc(mesh.meshletBounds.data()+first, first, count, obj.bucketId.toInt(), obj.cmdId, true);
+    drawCmd.addClusters(obj.cmdId, uint32_t(count));
+    obj.clusterCount = uint32_t(count+1);
+    } else
+#endif
+    obj.clusterId = clusterId(*obj.bucketId, first, count, obj.bucketId.toInt(), obj.cmdId);
   obj.alpha     = mat.alpha;
   obj.timeShift = -scene.tickCount;
 
@@ -228,7 +265,8 @@ VisualObjects::Item VisualObjects::get(const StaticMesh& mesh, const Material& m
     return Item(); // null command
 
   obj.objInstance = instanceMem.alloc(sizeof(InstanceDesc));
-  clustersMem[obj.clusterId].instanceId = obj.objInstance.offsetId<InstanceDesc>();
+  for(uint32_t i=0; i<obj.clusterCount; ++i)
+    clustersMem[obj.clusterId+i].instanceId = obj.objInstance.offsetId<InstanceDesc>();
 
   if(type==DrawCommands::Morph) {
     obj.objMorphAnim = instanceMem.alloc(sizeof(MorphDesc)*Resources::MAX_MORPH_LAYERS);
@@ -297,7 +335,8 @@ VisualObjects::Item VisualObjects::get(const StaticMesh& mesh, const Material& m
   obj.iboLen    = uint32_t(iboLen);
   obj.bucketId  = bucketsMem.alloc(mat, mesh);
   obj.cmdId     = drawCmd.commandId(mat, type, obj.bucketId.toInt());
-  obj.clusterId = clusterId(cluster, iboOff/PackedMesh::MaxInd, iboLen/PackedMesh::MaxInd, obj.bucketId.toInt(), obj.cmdId);
+  obj.clusterCount = uint32_t(iboLen/PackedMesh::MaxInd);
+  obj.clusterId = clusterId(cluster, iboOff/PackedMesh::MaxInd, obj.clusterCount, obj.bucketId.toInt(), obj.cmdId);
   obj.alpha     = mat.alpha;
   obj.timeShift = -scene.tickCount;
 
@@ -352,7 +391,7 @@ void VisualObjects::free(size_t id) {
   Object& obj = objects[id];
 
   const uint32_t meshletCount = (obj.iboLen/PackedMesh::MaxInd);
-  const uint32_t numCluster = (obj.type==DrawCommands::Landscape ? meshletCount : 1);
+  const uint32_t numCluster = obj.clusterCount;
 
   drawCmd.addClusters(obj.cmdId, -meshletCount);
   clustersMem.free(obj.clusterId, numCluster);
@@ -484,7 +523,7 @@ void VisualObjects::setAsGhost(size_t id, bool g) {
   obj.cmdId = drawCmd.commandId(mat, cx.type, obj.bucketId.toInt());
   drawCmd.addClusters(obj.cmdId, +meshletCount);
 
-  const uint32_t numCluster = (obj.type==DrawCommands::Landscape ? meshletCount : 1);
+  const uint32_t numCluster = obj.clusterCount;
   for(size_t i=0; i<numCluster; ++i) {
     clustersMem[obj.clusterId + i].commandId = obj.cmdId;
     clustersMem[obj.clusterId + i].bucketId  = obj.bucketId.toInt();
@@ -494,8 +533,12 @@ void VisualObjects::setAsGhost(size_t id, bool g) {
 
 void VisualObjects::prepareGlobals(Encoder<CommandBuffer>& enc, uint8_t fId) {
   instanceMem.commit(enc, fId);
+#ifdef RGDS
+  drawCmd.prepareMainView(fId);
+#else
   clustersMem.commit(enc, fId);
   drawCmd.commit(enc);
+#endif
   bucketsMem.commit(enc, fId);
   }
 

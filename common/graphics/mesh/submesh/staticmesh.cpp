@@ -10,7 +10,11 @@ StaticMesh::StaticMesh(const PackedMesh& mesh) {
   const Vertex* vert=mesh.vertices.data();
   vbo  = Resources::vbo<Vertex>  (vert,mesh.vertices.size());
   ibo  = Resources::ibo<uint32_t>(mesh.indices.data(),mesh.indices.size());
+#ifdef RGDS
+  meshletIndices = PackedMesh::compactIndices(mesh.indices8);
+#else
   ibo8 = Resources::ssbo(mesh.indices8.data(),mesh.indices8.size());
+#endif
 
   sub.resize(mesh.subMeshes.size());
   for(size_t i=0;i<mesh.subMeshes.size();++i) {
@@ -20,6 +24,9 @@ StaticMesh::StaticMesh(const PackedMesh& mesh) {
     sub[i].iboLength = mesh.subMeshes[i].iboLength;
     }
   bbox.assign(mesh.bbox());
+#ifdef RGDS
+  meshletBounds = mesh.meshletBounds;
+#endif
 
   if(Shaders::options().doRtScene) {
     for(size_t i=0;i<mesh.subMeshes.size();++i) {
@@ -59,7 +66,11 @@ StaticMesh::StaticMesh(const Material& mat, std::vector<Resources::Vertex> cvbo,
     ibo[at + 2] = uint8_t(prim);
     ibo[at + 3] = uint8_t(vert);
 
+#ifdef RGDS
+    meshletIndices = PackedMesh::compactIndices(ibo);
+#else
     ibo8 = Resources::ssbo(ibo.data(),ibo.size());
+#endif
     }
   vbo  = Resources::vbo<Vertex>(cvbo.data(),cvbo.size());
   ibo  = Resources::ibo(cibo.data(),cibo.size());

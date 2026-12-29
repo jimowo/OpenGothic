@@ -473,6 +473,10 @@ class GameScript final {
 
     std::set<std::pair<size_t,size_t>>                          dlgKnownInfos;
     std::vector<std::shared_ptr<zenkit::IInfo>>                 dialogsInfo;
+#ifdef RGDS
+    std::unordered_map<int32_t,std::vector<size_t>>             infoByNpc;
+    bool                                                        infoIndexValid = false;
+#endif
     zenkit::CutsceneLibrary                                     dialogs;
     AsyncSpeech                                                 speech;
     std::unordered_map<size_t,AiState>                          aiStates;

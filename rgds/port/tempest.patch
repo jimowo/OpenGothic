@@ -1,0 +1,569 @@
+diff --git a/Engine/CMakeLists.txt b/Engine/CMakeLists.txt
+index df46402..695c84b 100644
+--- a/Engine/CMakeLists.txt
++++ b/Engine/CMakeLists.txt
+@@ -143,6 +143,10 @@ if(TEMPEST_BUILD_AUDIO)
+   set(ALSOFT_BUILD_ROUTER OFF CACHE INTERNAL "")
+   set(LIBTYPE "STATIC") # TODO: any proper way to do this?!
+   add_definitions(-DAL_ALEXT_PROTOTYPES)
++  if(RGDS)
++    target_include_directories(Tempest PRIVATE "thirdparty/openal-soft/include" "$ENV{VULKAN_SDK}/include/SDL2" "$ENV{VULKAN_SDK}/include/libdrm")
++    target_link_libraries(Tempest PRIVATE "$ENV{VULKAN_SDK}/lib/libSDL2.so" "$ENV{VULKAN_SDK}/lib/libdrm.so")
++  endif()
+   add_subdirectory("thirdparty/openal-soft" EXCLUDE_FROM_ALL)
+   target_include_directories(${PROJECT_NAME} PRIVATE "thirdparty/openal-soft/include")
+   target_link_libraries(${PROJECT_NAME} PRIVATE OpenAL)
+@@ -177,6 +181,8 @@ if(TEMPEST_BUILD_VULKAN)
+   target_include_directories(${PROJECT_NAME} PRIVATE "$ENV{VULKAN_SDK}/include")
+   if(WIN32)
+     target_link_libraries(${PROJECT_NAME} PRIVATE vulkan-1)
++  elseif(RGDS)
++    target_link_libraries(Tempest PRIVATE "$ENV{VULKAN_SDK}/lib/libvulkan.so")
+   else()
+     target_link_libraries(${PROJECT_NAME} PRIVATE vulkan)
+   endif()
+@@ -365,7 +371,13 @@ elseif(ANDROID)
+   target_link_libraries(${PROJECT_NAME} PRIVATE native_app_glue android dl log)
+   target_link_options(${PROJECT_NAME} INTERFACE "-Wl,-u,main" "-Wl,--export-dynamic-symbol=main")
+ elseif(UNIX)
+-  target_link_libraries(${PROJECT_NAME} PRIVATE X11 Xcursor)
++  if(RGDS)
++    set_source_files_properties(system/api/x11api.cpp gapi/vulkan/vswapchain.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
++    target_sources(Tempest PRIVATE "${CMAKE_SOURCE_DIR}/rgds/port/rgds.cpp" "${CMAKE_SOURCE_DIR}/rgds/port/assistant.cpp")
++    target_compile_definitions(Tempest PUBLIC RGDS)
++  else()
++    target_link_libraries(${PROJECT_NAME} PRIVATE X11 Xcursor)
++  endif()
+ endif()
+ 
+ install(
+diff --git a/Engine/gapi/vulkan/vallocator.cpp b/Engine/gapi/vulkan/vallocator.cpp
+index 38287c2..daa7dc4 100644
+--- a/Engine/gapi/vulkan/vallocator.cpp
++++ b/Engine/gapi/vulkan/vallocator.cpp
+@@ -184,15 +184,27 @@ VBuffer VAllocator::alloc(const void *mem, size_t size, MemUsage usage, BufferHe
+     }
+   else if(bufHeap==BufferHeap::Upload && (usage & MemUsage::StorageBuffer)==MemUsage::StorageBuffer) {
+     propsCnt = 2;
++#ifdef RGDS
++    props[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++#else
+     props[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++#endif
+     props[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+     }
+   else if(bufHeap==BufferHeap::Upload)
+     props[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+   else if(bufHeap==BufferHeap::Device)
+     props[0] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+-  else if(bufHeap==BufferHeap::Readback)
++  else if(bufHeap==BufferHeap::Readback) {
++#ifdef RGDS
++    // Reading an entire frame from write-combined memory is slow on RK3566.
++    propsCnt = 2;
++    props[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++    props[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++#else
+     props[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++#endif
++    }
+   else
+     propsCnt = 0;
+ 
+diff --git a/Engine/gapi/vulkan/vcommandbuffer.cpp b/Engine/gapi/vulkan/vcommandbuffer.cpp
+index 50147b5..695ba7e 100644
+--- a/Engine/gapi/vulkan/vcommandbuffer.cpp
++++ b/Engine/gapi/vulkan/vcommandbuffer.cpp
+@@ -435,6 +435,8 @@ void VCommandBuffer::handleSync(const ShaderReflection::LayoutDesc& lay, const S
+     }
+ 
+   for(size_t i=0; i<MaxBindings; ++i) {
++    if(((sync.read|sync.write) & (1u<<i))==0)
++      continue;
+     NonUniqResId nonUniqId = NonUniqResId::I_None;
+     auto         data      = bindings.data[i];
+     if(data==nullptr)
+@@ -543,7 +545,8 @@ void VCommandBuffer::implSetUniforms(const PipelineStage st) {
+                             pLay, 0, 1,
+                             &dset.set, 0, nullptr);
+     } else {
+-    auto dset = pushDescriptors.push(*pb, *lay, bindings);
++    const auto setLayout = st==PipelineStage::S_Graphics ? curDrawPipeline->setLayout : curCompPipeline->setLayout;
++    auto dset = pushDescriptors.push(setLayout, *lay, bindings);
+     vkCmdBindDescriptorSets(impl, bindPoint,
+                             pLay, 0, 1,
+                             &dset, 0, nullptr);
+diff --git a/Engine/gapi/vulkan/vdevice.cpp b/Engine/gapi/vulkan/vdevice.cpp
+index b82569c..b4ec375 100644
+--- a/Engine/gapi/vulkan/vdevice.cpp
++++ b/Engine/gapi/vulkan/vdevice.cpp
+@@ -11,6 +11,12 @@
+ #include <Tempest/Log>
+ #include <cstring>
+ #include <array>
++#ifdef RGDS
++#include <fstream>
++#include <zlib.h>
++#include <cstdio>
++#include <cstdlib>
++#endif
+ 
+ using namespace Tempest;
+ using namespace Tempest::Detail;
+@@ -46,7 +52,9 @@ static bool extensionSupport(const std::vector<VkExtensionProperties>& list, con
+ 
+ 
+ const std::initializer_list<const char*> VDevice::requiredExtensions = {
++#ifndef RGDS
+   VK_KHR_SWAPCHAIN_EXTENSION_NAME
++#endif
+   };
+ 
+ VDevice::autoDevice::~autoDevice() {
+@@ -80,6 +88,54 @@ VkResult VDevice::Queue::present(VkPresentInfoKHR& presentInfo) {
+   }
+ 
+ 
++#ifdef RGDS
++// Keep the cache local to the device and renderer. Reject incomplete files
++// and caches belonging to a different Vulkan driver before passing them on.
++static constexpr size_t maxCacheBytes = 32*1024*1024;
++static std::vector<uint8_t> readCache(const char* path, VkPhysicalDevice physical) {
++  std::ifstream file(path,std::ios::binary | std::ios::ate);
++  const auto end = file.tellg();
++  if(end<decltype(end)(sizeof(VkPipelineCacheHeaderVersionOne)+sizeof(uint32_t)) ||
++     end>decltype(end)(maxCacheBytes+sizeof(uint32_t)))
++    return {};
++  std::vector<uint8_t> bytes(static_cast<size_t>(end)-sizeof(uint32_t));
++  file.seekg(0);
++  if(!file.read(reinterpret_cast<char*>(bytes.data()),bytes.size()))
++    return {};
++  uint32_t checksum = 0;
++  if(!file.read(reinterpret_cast<char*>(&checksum),sizeof(checksum)) ||
++     crc32(0,bytes.data(),uint32_t(bytes.size()))!=checksum)
++    return {};
++  VkPipelineCacheHeaderVersionOne header{};
++  std::memcpy(&header,bytes.data(),sizeof(header));
++  VkPhysicalDeviceProperties props{};
++  vkGetPhysicalDeviceProperties(physical,&props);
++  if(header.headerSize!=sizeof(header) || header.headerVersion!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
++     header.vendorID!=props.vendorID || header.deviceID!=props.deviceID ||
++     std::memcmp(header.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE)!=0)
++    return {};
++  return bytes;
++  }
++
++static void writeCache(const char* path, VkDevice device, VkPipelineCache cache) {
++  size_t size = 0;
++  if(vkGetPipelineCacheData(device,cache,&size,nullptr)!=VK_SUCCESS ||
++     size<=sizeof(VkPipelineCacheHeaderVersionOne) || size>maxCacheBytes)
++    return;
++  std::vector<uint8_t> bytes(size);
++  if(vkGetPipelineCacheData(device,cache,&size,bytes.data())!=VK_SUCCESS)
++    return;
++  const std::string tmp = std::string(path)+".tmp";
++  std::ofstream file(tmp,std::ios::binary | std::ios::trunc);
++  const uint32_t checksum = crc32(0,bytes.data(),uint32_t(size));
++  file.write(reinterpret_cast<const char*>(bytes.data()),size);
++  file.write(reinterpret_cast<const char*>(&checksum),sizeof(checksum));
++  file.close();
++  if(file && std::rename(tmp.c_str(),path)==0)
++    Log::i("RGDS pipeline cache saved ",size," bytes");
++  }
++#endif
++
+ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalDevice pdev)
+   :instance(instance), hasDeviceFeatures2(hasDeviceFeatures2),
+     fboMap(*this), setLayouts(*this), psoLayouts(*this), descPool(*this) {
+@@ -90,6 +146,18 @@ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalD
+   vkGetPhysicalDeviceMemoryProperties(pdev, &memoryProperties);
+ 
+   physicalDevice = pdev;
++#ifdef RGDS
++  if(auto path = std::getenv("RGDS_PIPELINE_CACHE")) {
++    auto bytes = readCache(path,pdev);
++    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
++    info.initialDataSize = bytes.size();
++    info.pInitialData = bytes.empty() ? nullptr : bytes.data();
++    if(vkCreatePipelineCache(device.impl,&info,nullptr,&pipelineCache)!=VK_SUCCESS)
++      pipelineCache = VK_NULL_HANDLE;
++    else
++      Log::i("RGDS pipeline cache input ",bytes.size()," bytes");
++    }
++#endif
+   allocator.setDevice(*this);
+   descPool.setupLimits();
+   if(props.hasDescriptorHeap)
+@@ -100,6 +168,13 @@ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalD
+ 
+ VDevice::~VDevice() {
+   vkDeviceWaitIdle(device.impl);
++#ifdef RGDS
++  if(pipelineCache!=VK_NULL_HANDLE) {
++    if(auto path = std::getenv("RGDS_PIPELINE_CACHE"))
++      writeCache(path,device.impl,pipelineCache);
++    vkDestroyPipelineCache(device.impl,pipelineCache,nullptr);
++    }
++#endif
+   data.reset();
+ 
+   for(auto& i:timeline.timepoint) {
+@@ -196,6 +271,12 @@ void VDevice::createLogicalDevice(VkPhysicalDevice pdev) {
+   VkPhysicalDeviceFeatures deviceFeatures = {};
+   deviceFeatures.samplerAnisotropy    = supportedFeatures.samplerAnisotropy;
+   deviceFeatures.textureCompressionBC = supportedFeatures.textureCompressionBC;
++#ifdef RGDS
++  deviceFeatures.shaderStorageImageWriteWithoutFormat = supportedFeatures.shaderStorageImageWriteWithoutFormat;
++  deviceFeatures.shaderStorageImageReadWithoutFormat  = supportedFeatures.shaderStorageImageReadWithoutFormat;
++  deviceFeatures.shaderStorageImageExtendedFormats    = supportedFeatures.shaderStorageImageExtendedFormats;
++  deviceFeatures.shaderInt64                          = supportedFeatures.shaderInt64;
++#endif
+   deviceFeatures.tessellationShader   = supportedFeatures.tessellationShader;
+   deviceFeatures.geometryShader       = supportedFeatures.geometryShader;
+   deviceFeatures.fillModeNonSolid     = supportedFeatures.fillModeNonSolid;
+@@ -466,6 +547,12 @@ void VDevice::deviceProps(VkInstance instance, const bool hasDeviceFeatures2, Vk
+   VkPhysicalDeviceFeatures deviceFeatures = {};
+   deviceFeatures.samplerAnisotropy    = supportedFeatures.samplerAnisotropy;
+   deviceFeatures.textureCompressionBC = supportedFeatures.textureCompressionBC;
++#ifdef RGDS
++  deviceFeatures.shaderStorageImageWriteWithoutFormat = supportedFeatures.shaderStorageImageWriteWithoutFormat;
++  deviceFeatures.shaderStorageImageReadWithoutFormat  = supportedFeatures.shaderStorageImageReadWithoutFormat;
++  deviceFeatures.shaderStorageImageExtendedFormats    = supportedFeatures.shaderStorageImageExtendedFormats;
++  deviceFeatures.shaderInt64                          = supportedFeatures.shaderInt64;
++#endif
+   deviceFeatures.tessellationShader   = supportedFeatures.tessellationShader;
+   deviceFeatures.geometryShader       = supportedFeatures.geometryShader;
+   deviceFeatures.fillModeNonSolid     = supportedFeatures.fillModeNonSolid;
+@@ -825,7 +912,11 @@ void VDevice::deviceQueueProps(VkPhysicalDevice device, VkProps& props) {
+     static const VkQueueFlags rqFlag = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+ 
+     const bool graphicsSupport = ((queueFamily.queueFlags & rqFlag)==rqFlag);
+-    const bool presentSupport  = VSwapchain::checkPresentationSupport(device, i);
++#ifdef RGDS
++    const bool presentSupport = graphicsSupport;
++#else
++    const bool presentSupport = VSwapchain::checkPresentationSupport(device, i);
++#endif
+ 
+     if(graphicsSupport)
+       graphics = i;
+@@ -1125,12 +1216,14 @@ std::shared_ptr<VFence> VDevice::submit(VCommandBuffer& cmd) {
+ 
+   SmallArray<VkSemaphore, 32> wait(cmd.swapchainSync.size());
+   size_t                      waitCnt = 0;
++#ifndef RGDS
+   for(auto& s:cmd.swapchainSync) {
+     if(auto sem = s->owner->aquireSemaphore()) {
+       wait[waitCnt] = sem;
+       ++waitCnt;
+       }
+     }
++#endif
+ 
+   std::lock_guard<std::mutex> guard(timeline.sync);
+   auto pfence = aquireFence();
+diff --git a/Engine/gapi/vulkan/vdevice.h b/Engine/gapi/vulkan/vdevice.h
+index c19584d..03f5b77 100644
+--- a/Engine/gapi/vulkan/vdevice.h
++++ b/Engine/gapi/vulkan/vdevice.h
+@@ -417,6 +417,7 @@ class VDevice : public AbstractGraphicsApi::Device {
+     VkPhysicalDevice        physicalDevice     = nullptr;
+     const bool              hasDeviceFeatures2 = false;
+     autoDevice              device;
++    VkPipelineCache         pipelineCache = VK_NULL_HANDLE;
+ 
+     Queue                   queues[3];
+     Queue*                  graphicsQueue = nullptr;
+diff --git a/Engine/gapi/vulkan/vpipeline.cpp b/Engine/gapi/vulkan/vpipeline.cpp
+index a9532d8..0ea22a9 100644
+--- a/Engine/gapi/vulkan/vpipeline.cpp
++++ b/Engine/gapi/vulkan/vpipeline.cpp
+@@ -71,7 +71,8 @@ VPipeline::VPipeline(VDevice& device, Topology tp, const RenderState& st, const
+       wgSize = mesh->comp.wgSize;
+       }
+ 
+-    pipelineLayout = device.props.hasDescriptorHeap ? VK_NULL_HANDLE : device.psoLayouts.findLayout(pb, layout);
++    setLayout = device.props.hasDescriptorHeap ? VK_NULL_HANDLE : device.setLayouts.findLayout(layout);
++    pipelineLayout = setLayout==VK_NULL_HANDLE ? VK_NULL_HANDLE : device.psoLayouts.findLayout(pb, setLayout);
+     }
+   catch(...) {
+     cleanup();
+@@ -322,7 +323,7 @@ VkPipeline VPipeline::initGraphicsPipeline(VDevice& device,
+     }
+ 
+   VkPipeline graphicsPipeline = VK_NULL_HANDLE;
+-  const auto err = vkCreateGraphicsPipelines(device.device.impl,VK_NULL_HANDLE,1,&pipelineInfo,nullptr,&graphicsPipeline);
++  const auto err = vkCreateGraphicsPipelines(device.device.impl,device.pipelineCache,1,&pipelineInfo,nullptr,&graphicsPipeline);
+   if(err!=VK_SUCCESS)
+     throw std::system_error(Tempest::GraphicsErrc::InvalidShaderModule);
+   return graphicsPipeline;
+@@ -397,7 +398,8 @@ VCompPipeline::VCompPipeline(VDevice& device, const VShader& comp)
+   VkPipelineCreateFlags2CreateInfo createFlags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+   createFlags2.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+ 
+-  pipelineLayout = device.props.hasDescriptorHeap ? VK_NULL_HANDLE : device.psoLayouts.findLayout(pb, layout);
++  setLayout = device.props.hasDescriptorHeap ? VK_NULL_HANDLE : device.setLayouts.findLayout(layout);
++  pipelineLayout = setLayout==VK_NULL_HANDLE ? VK_NULL_HANDLE : device.psoLayouts.findLayout(pb, setLayout);
+   shader         = Detail::DSharedPtr<const VShader*>{&comp};
+ 
+   VkDevice dev = device.device.impl;
+@@ -419,7 +421,7 @@ VCompPipeline::VCompPipeline(VDevice& device, const VShader& comp)
+       createFlags2.pNext = info.pNext;
+       info.pNext         = &createFlags2;
+       }
+-    const auto err = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &info, nullptr, &impl);
++    const auto err = vkCreateComputePipelines(dev, device.pipelineCache, 1, &info, nullptr, &impl);
+     if(err!=VK_SUCCESS)
+       throw std::system_error(Tempest::GraphicsErrc::InvalidShaderModule);
+ 
+@@ -477,7 +479,7 @@ VkPipeline VCompPipeline::instance(VkPipelineLayout pLay) {
+     info.flags              = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+     info.basePipelineHandle = impl;
+     info.basePipelineIndex  = -1;
+-    const auto err = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &info, nullptr, &val);
++    const auto err = vkCreateComputePipelines(dev, device.pipelineCache, 1, &info, nullptr, &val);
+     if(err!=VK_SUCCESS)
+       throw std::system_error(Tempest::GraphicsErrc::InvalidShaderModule);
+ 
+diff --git a/Engine/gapi/vulkan/vpipeline.h b/Engine/gapi/vulkan/vpipeline.h
+index 4e4ba70..242fae6 100644
+--- a/Engine/gapi/vulkan/vpipeline.h
++++ b/Engine/gapi/vulkan/vpipeline.h
+@@ -41,6 +41,7 @@ class VPipeline : public AbstractGraphicsApi::Pipeline {
+     LayoutDesc         layout;
+     SyncDesc           sync;
+ 
++    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+     VkPipelineLayout   pipelineLayout = VK_NULL_HANDLE;
+     uint32_t           defaultStride  = 0;
+ 
+@@ -115,6 +116,7 @@ class VCompPipeline : public AbstractGraphicsApi::CompPipeline {
+     LayoutDesc           layout;
+     SyncDesc             sync;
+ 
++    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+     VkPipelineLayout     pipelineLayout = VK_NULL_HANDLE;
+     VkPipeline           impl           = VK_NULL_HANDLE;
+ 
+diff --git a/Engine/gapi/vulkan/vpushdescriptor.cpp b/Engine/gapi/vulkan/vpushdescriptor.cpp
+index a921980..85a88c3 100644
+--- a/Engine/gapi/vulkan/vpushdescriptor.cpp
++++ b/Engine/gapi/vulkan/vpushdescriptor.cpp
+@@ -24,14 +24,25 @@ VPushDescriptor::VPushDescriptor(VDevice &dev)
+   }
+ 
+ VPushDescriptor::~VPushDescriptor() {
++#ifdef RGDS
++  for(auto& pool:descPool)
++    dev.descPool.freePool(pool.impl);
++  descPool.clear();
++#endif
+   reset();
+   }
+ 
+ void VPushDescriptor::reset() {
+-  descPool.reserve(descPool.size());
++#ifdef RGDS
++  // Each command buffer owns these pools. Its fence has completed before
++  // reset, so only descriptor storage is reused. push() rewrites bindings.
++  for(auto& entry:reusable)
++    entry.second.next = 0;
++#else
+   for(auto& i:descPool)
+     dev.descPool.freePool(i.impl);
+   descPool.clear();
++#endif
+ 
+   resPool.reserve(resPool.size());
+   for(auto& i:resPool) {
+@@ -49,8 +60,12 @@ void VPushDescriptor::onNextCmdChunk() {
+   lastSmpHeap = nullptr;
+   }
+ 
+-VkDescriptorSet VPushDescriptor::allocSet(const LayoutDesc& lay) {
+-  const auto dLayout       = dev.setLayouts.findLayout(lay);
++VkDescriptorSet VPushDescriptor::allocSet(VkDescriptorSetLayout dLayout, const LayoutDesc& lay) {
++#ifdef RGDS
++  auto& sets = reusable[dLayout];
++  if(sets.next<sets.handles.size())
++    return sets.handles[sets.next++];
++#endif
+   const bool trackCapacity = !dev.props.hasPoolOutOfMemory;
+ 
+   VkResult ret = VK_SUCCESS;
+@@ -86,6 +101,10 @@ VkDescriptorSet VPushDescriptor::allocSet(const LayoutDesc& lay) {
+     vkAssert(ret);
+     if(trackCapacity)
+       descPool.back().remaining = remaining;
++#ifdef RGDS
++    sets.handles.push_back(desc);
++    ++sets.next;
++#endif
+     return desc;
+     }
+   vkAssert(ret);
+@@ -189,14 +208,16 @@ void VPushDescriptor::bindHeap(VkCommandBuffer cmd, const DSharedPtr<VDescriptor
+     }
+   }
+ 
+-VkDescriptorSet VPushDescriptor::push(const PushBlock& pb, const LayoutDesc& lay, const Bindings& binding) {
+-  auto set = allocSet(lay);
++VkDescriptorSet VPushDescriptor::push(VkDescriptorSetLayout setLayout, const LayoutDesc& lay, const Bindings& binding) {
++  auto set = allocSet(setLayout, lay);
+ 
+   WriteInfo              winfo[MaxBindings] = {};
+   VkWriteDescriptorSet   wr   [MaxBindings] = {};
+   uint32_t               cntWr = 0;
+ 
+   for(size_t i=0; i<MaxBindings; ++i) {
++    if((lay.active & (1u<<i))==0)
++      continue;
+     auto  cls = lay.bindings[i];
+     auto& wx  = wr[cntWr];
+     VPushDescriptor::write(dev, wx, winfo[cntWr], uint32_t(i), cls,
+diff --git a/Engine/gapi/vulkan/vpushdescriptor.h b/Engine/gapi/vulkan/vpushdescriptor.h
+index 6885f93..2ce6593 100644
+--- a/Engine/gapi/vulkan/vpushdescriptor.h
++++ b/Engine/gapi/vulkan/vpushdescriptor.h
+@@ -4,6 +4,9 @@
+ #include "vpoolcache.h"
+ #include "gapi/shaderreflection.h"
+ #include <cstdint>
++#ifdef RGDS
++#include <unordered_map>
++#endif
+ 
+ namespace Tempest {
+ namespace Detail {
+@@ -32,7 +35,7 @@ class VPushDescriptor {
+     void            onNextCmdChunk();
+ 
+     void            pushHeap(VkCommandBuffer cmd, uint32_t* indices, const PushBlock& pb, const LayoutDesc& lay, const Bindings& binding);
+-    VkDescriptorSet push(const PushBlock &pb, const LayoutDesc& lay, const Bindings& binding);
++    VkDescriptorSet push(VkDescriptorSetLayout setLayout, const LayoutDesc& lay, const Bindings& binding);
+ 
+     static void     write(VDevice &dev, VkWriteDescriptorSet &wx, WriteInfo &infoW, uint32_t dstBinding,
+                           ShaderReflection::Class cls, AbstractGraphicsApi::NoCopy *data, uint32_t offset, const ComponentMapping& mapping, const Sampler &smp);
+@@ -60,11 +63,18 @@ class VPushDescriptor {
+       VPoolCache::PoolCapacity remaining;
+       };
+ 
+-    VkDescriptorSet allocSet(const LayoutDesc& layout);
++    VkDescriptorSet allocSet(VkDescriptorSetLayout setLayout, const LayoutDesc& layout);
+     uint32_t        allocHeap(VkCommandBuffer cmd, const uint32_t sz, const uint32_t step);
+ 
+     void            bindHeap(VkCommandBuffer cmd, const DSharedPtr<VDescriptorHeap*>& res, const DSharedPtr<VDescriptorHeap*>& smp);
+ 
++#ifdef RGDS
++    struct Sets {
++      std::vector<VkDescriptorSet> handles;
++      size_t next = 0;
++      };
++    std::unordered_map<VkDescriptorSetLayout,Sets> reusable;
++#endif
+     std::vector<DescPool> descPool;
+     std::vector<ResPool>  resPool;
+     std::vector<DSharedPtr<VDescriptorHeap*>> memHeap;
+diff --git a/Engine/gapi/vulkanapi.cpp b/Engine/gapi/vulkanapi.cpp
+index 3be70dd..11315af 100644
+--- a/Engine/gapi/vulkanapi.cpp
++++ b/Engine/gapi/vulkanapi.cpp
+@@ -134,8 +134,10 @@ struct Tempest::VulkanApi::Impl {
+     createInfo.pApplicationInfo = &appInfo;
+ 
+     std::vector<const char*> rqExt = {
++#ifndef RGDS
+       VK_KHR_SURFACE_EXTENSION_NAME,
+       surfaceExtensionName(),
++#endif
+       };
+ 
+     auto ext = instExtensionsList();
+@@ -284,7 +286,11 @@ AbstractGraphicsApi::Device* VulkanApi::createDevice(std::string_view gpuName) {
+ 
+ AbstractGraphicsApi::Swapchain *VulkanApi::createSwapchain(SystemApi::Window *w, AbstractGraphicsApi::Device *d) {
+   Detail::VDevice* dx   = reinterpret_cast<Detail::VDevice*>(d);
++#ifdef RGDS
++  throw std::system_error(Tempest::GraphicsErrc::NoDevice);
++#else
+   return new Detail::VSwapchain(*dx, w);
++#endif
+   }
+ 
+ AbstractGraphicsApi::PPipeline VulkanApi::createPipeline(AbstractGraphicsApi::Device *d, const RenderState &st, Topology tp,
+@@ -508,7 +514,9 @@ AbstractGraphicsApi::CommandBuffer* VulkanApi::createCommandBuffer(AbstractGraph
+ 
+ void VulkanApi::present(Device*, Swapchain *sw) {
+   Detail::VSwapchain* sx=reinterpret_cast<Detail::VSwapchain*>(sw);
++#ifndef RGDS
+   sx->present();
++#endif
+   }
+ 
+ std::shared_ptr<AbstractGraphicsApi::Fence> VulkanApi::submit(Device *d, CommandBuffer* cmd) {
+diff --git a/Engine/math/matrix.cpp b/Engine/math/matrix.cpp
+index c69cc4a..ccfe683 100644
+--- a/Engine/math/matrix.cpp
++++ b/Engine/math/matrix.cpp
+@@ -2,6 +2,9 @@
+ 
+ #include <cmath>
+ #include <algorithm>
++#if defined(RGDS) && defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ //#include <thirdparty/nv_math/nv_matrix.h>
+ // code is based on NvMath
+@@ -205,6 +208,20 @@ static void NvMultMat4x4f(float r[4][4], const float a[4][4], const float b[4][4
+ {
+     //assert(NvDifferentMatsf(r, a) && NvDifferentMatsf(r, b));
+ 
++#if defined(RGDS) && defined(__aarch64__)
++    const auto a0 = vld1q_f32(a[0]);
++    const auto a1 = vld1q_f32(a[1]);
++    const auto a2 = vld1q_f32(a[2]);
++    const auto a3 = vld1q_f32(a[3]);
++    for(int i=0; i<4; ++i) {
++      const auto col = vld1q_f32(b[i]);
++      auto v = vmulq_laneq_f32(a0,col,0);
++      v = vaddq_f32(v,vmulq_laneq_f32(a1,col,1));
++      v = vaddq_f32(v,vmulq_laneq_f32(a2,col,2));
++      v = vaddq_f32(v,vmulq_laneq_f32(a3,col,3));
++      vst1q_f32(r[i],v);
++      }
++#else
+     r[0][0] = a[0][0]*b[0][0]+a[1][0]*b[0][1]+a[2][0]*b[0][2]+a[3][0]*b[0][3];
+     r[0][1] = a[0][1]*b[0][0]+a[1][1]*b[0][1]+a[2][1]*b[0][2]+a[3][1]*b[0][3];
+     r[0][2] = a[0][2]*b[0][0]+a[1][2]*b[0][1]+a[2][2]*b[0][2]+a[3][2]*b[0][3];
+@@ -224,6 +241,7 @@ static void NvMultMat4x4f(float r[4][4], const float a[4][4], const float b[4][4
+     r[3][1] = a[0][1]*b[3][0]+a[1][1]*b[3][1]+a[2][1]*b[3][2]+a[3][1]*b[3][3];
+     r[3][2] = a[0][2]*b[3][0]+a[1][2]*b[3][1]+a[2][2]*b[3][2]+a[3][2]*b[3][3];
+     r[3][3] = a[0][3]*b[3][0]+a[1][3]*b[3][1]+a[2][3]*b[3][2]+a[3][3]*b[3][3];
++#endif
+ }
+ 
+ static void NvMultMatf(float result[4][4], const float a[4][4], const float b[4][4])
+diff --git a/Engine/system/systemapi.cpp b/Engine/system/systemapi.cpp
+index 28439b3..e092af3 100644
+--- a/Engine/system/systemapi.cpp
++++ b/Engine/system/systemapi.cpp
+@@ -2,6 +2,9 @@
+ 
+ #include "api/windowsapi.h"
+ #include "api/x11api.h"
++#ifdef RGDS
++#include "rgds.h"
++#endif
+ #include "api/waylandapi.h"
+ #include "api/macosapi.h"
+ #include "api/iosapi.h"
+@@ -106,6 +109,8 @@ SystemApi& SystemApi::inst() {
+   static WindowsApi api;
+ #elif defined(__ANDROID__)
+   static AndroidApi api;
++#elif defined(RGDS)
++  static RgdsApi api;
+ #elif defined(__UNIX__)
+   static SystemApi& api = []() -> SystemApi& {
+ #if defined(TEMPEST_BUILD_WAYLAND)

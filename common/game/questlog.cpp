@@ -1,5 +1,8 @@
 #include "questlog.h"
 #include "serialize.h"
+#ifdef RGDS
+#include "resources.h"
+#endif
 
 QuestLog::QuestLog() {
   }
@@ -49,5 +52,11 @@ void QuestLog::load(Serialize &fin) {
 
   for(auto& i:quests){
     fin.read(i.name,reinterpret_cast<uint8_t&>(i.section),reinterpret_cast<uint8_t&>(i.status),i.entry);
+#ifdef RGDS
+    // Existing English saves store the quest key and its journal text verbatim.
+    i.name = Resources::localized(i.name);
+    for(auto& text:i.entry)
+      text = Resources::localized(text);
+#endif
     }
   }

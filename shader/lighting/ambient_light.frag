@@ -88,15 +88,24 @@ vec3 luminance(ivec2 fragCoord, vec3 norm) {
 void main() {
   const ivec2 fragCoord = ivec2(gl_FragCoord.xy);
 
-  const vec3  diff = texelFetch(gbufDiffuse, fragCoord, 0).rgb;
+  const vec4  diff = texelFetch(gbufDiffuse, fragCoord, 0);
   const vec3  norm = normalFetch(gbufNormal, fragCoord);
 
   // const vec3  linear = vec3(1);
-  const vec3  linear = textureAlbedo(diff);
+  const vec3  linear = textureAlbedo(diff.rgb);
   const float ao     = textureSsao();
 
   vec3 color = linear;
+#if defined(RGDS)
+  // No shadow maps on RG DS. Resolve sun and ambient in one pass using
+  // the same albedo and normal instead of sampling the G-buffer twice.
+  float light = 0.0;
+  if(!isGBufFlat(diff.a) && scene.sunDir.y>0.0)
+    light = max(dot(scene.sunDir,norm), 0.0);
+  color *= luminance(fragCoord,norm) + scene.sunColor * light * Fd_Lambert;
+#else
   color *= luminance(fragCoord, norm);
+#endif
 #if defined(SURFEL_GI)
   //NOTE: pre-exposed already
   color *= ao;

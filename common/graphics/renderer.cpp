@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include <cstdlib>
 
 #include <Tempest/Color>
 #include <Tempest/Fence>
@@ -99,7 +100,12 @@ Renderer::Renderer() {
   sky.transLut      = device.attachment(sky.lutRGBFormat, 256, 64);
   sky.multiScatLut  = device.attachment(sky.lutRGBFormat,  32, 32);
   sky.viewLut       = device.attachment(Tempest::TextureFormat::RGBA32F, 128, 64);
+#ifdef RGDS
+  sky.viewCldLut    = device.attachment(Tempest::TextureFormat::RGBA32F, 128, 64);
+  sky.pendingView   = device.attachment(Tempest::TextureFormat::RGBA32F, 128, 64);
+#else
   sky.viewCldLut    = device.attachment(Tempest::TextureFormat::RGBA32F, 512, 256);
+#endif
   sky.irradianceLut = device.image2d(TextureFormat::RGBA32F, 3,2);
 
   setupSettings();
@@ -112,6 +118,9 @@ Renderer::~Renderer() {
 void Renderer::setupSettings() {
   settings.zEnvMappingEnabled = Gothic::settingsGetI("ENGINE","zEnvMappingEnabled")!=0;
   settings.zCloudShadowScale  = Gothic::settingsGetI("ENGINE","zCloudShadowScale") !=0;
+#ifdef RGDS
+  settings.zCloudShadowScale = false;
+#endif
   settings.zFogRadial         = Gothic::settingsGetI("RENDERER_D3D","zFogRadial")!=0;
   {
     // wind
@@ -507,6 +516,16 @@ void Renderer::resetSkyFog() {
 void Renderer::prepareSky(Tempest::Encoder<Tempest::CommandBuffer>& cmd, WorldView& wview) {
   auto& scene   = wview.sceneGlobals();
 
+#ifdef RGDS
+  // Build a complete sky before publishing it. Subsequent updates span
+  // several frames so a periodic LUT refresh cannot monopolize the GPU.
+  const bool first = !sky.lutIsInitialized;
+  sky.updateLight = false;
+  if(!first && sky.skyRow==0 && scene.tickCount<sky.nextUpdate)
+    return;
+  if(first)
+    sky.skyRow = 0;
+#endif
   cmd.setDebugMarker("Sky LUT");
   if(!sky.lutIsInitialized) {
     sky.lutIsInitialized = true;
@@ -539,7 +558,16 @@ void Renderer::prepareSky(Tempest::Encoder<Tempest::CommandBuffer>& cmd, WorldVi
     }
 
   auto sz = Vec2(float(sky.viewLut.w()), float(sky.viewLut.h()));
+#ifdef RGDS
+  const uint32_t rows = first ? sky.viewLut.h() : 8;
+  if(sky.skyRow==0)
+    cmd.setFramebuffer({{sky.pendingView, Tempest::Discard, Tempest::Preserve}});
+  else
+    cmd.setFramebuffer({{sky.pendingView, Tempest::Preserve, Tempest::Preserve}});
+  cmd.setScissor(0, int(sky.skyRow), int(sky.viewLut.w()), int(rows));
+#else
   cmd.setFramebuffer({{sky.viewLut, Tempest::Discard, Tempest::Preserve}});
+#endif
   cmd.setBinding(0, scene.uboGlobal[SceneGlobals::V_Main]);
   cmd.setBinding(1, sky.transLut,     sky.sampler);
   cmd.setBinding(2, sky.multiScatLut, sky.sampler);
@@ -547,6 +575,15 @@ void Renderer::prepareSky(Tempest::Encoder<Tempest::CommandBuffer>& cmd, WorldVi
   cmd.setPushData(&sz, sizeof(sz));
   cmd.setPipeline(shaders.skyViewLut);
   cmd.draw(nullptr, 0, 3);
+#ifdef RGDS
+  sky.skyRow += rows;
+  if(sky.skyRow<sky.viewLut.h())
+    return;
+  sky.skyRow = 0;
+  sky.nextUpdate = uint32_t(scene.tickCount+1000);
+  sky.updateLight = true;
+  std::swap(sky.viewLut, sky.pendingView);
+#endif
 
   sz = Vec2(float(sky.viewCldLut.w()), float(sky.viewCldLut.h()));
   cmd.setFramebuffer({{sky.viewCldLut, Tempest::Discard, Tempest::Preserve}});
@@ -673,13 +710,16 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     return;
     }
 
+#ifndef RGDS
   wview.visibilityPass(cmd, 0);
+#endif
   prepareSky(cmd, wview);
 
+#ifndef RGDS
   drawHiZ (cmd, wview);
   buildHiZ(cmd);
-
   wview.visibilityPass(cmd, 1);
+#endif
   drawGBuffer(cmd, fId, wview);
 
   drawShadowMap(cmd, fId, wview);
@@ -692,18 +732,27 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
 
   drawSwRT(cmd, wview);
 
-  prepareIrradiance(cmd, wview);
+#ifdef RGDS
+  if(sky.updateLight)
+#endif
+    prepareIrradiance(cmd, wview);
   prepareExposure(cmd, wview);
   prepareSSAO(cmd, wview);
+#ifndef RGDS
   prepareFog (cmd, wview);
+#endif
   prepareGi  (cmd, wview);
   prepareMicrorendering(cmd, wview);
   prepareSurfels(cmd, wview);
 
   cmd.setFramebuffer({{sceneLinear, Tempest::Discard, Tempest::Preserve}}, {zbuffer, Tempest::Readonly});
+#ifndef RGDS
   drawShadowResolve(cmd, wview);
+#endif
   drawAmbient(cmd, wview);
+#ifndef RGDS
   drawLights(cmd, wview);
+#endif
   drawSky(cmd, wview);
   drawLightTreeDbg(sceneLinear, cmd, wview);
 
@@ -712,9 +761,16 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     hud(cmd);
     }
 
+#ifdef RGDS
+  const bool waterVisible = wview.drawCommands().hasVisible(Material::Water);
+  if(waterVisible || wview.drawCommands().hasVisible(Material::Ghost))
+    stashSceneAux(cmd);
+  if(waterVisible)
+    drawGWater(cmd, wview);
+#else
   stashSceneAux(cmd);
-
   drawGWater(cmd, wview);
+#endif
 
   cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}}, {zbuffer, Tempest::Preserve, Tempest::Preserve});
   cmd.setDebugMarker("Sun&Moon");
@@ -738,7 +794,10 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     }
 
   cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}});
-  drawReflections(cmd, wview);
+#ifdef RGDS
+  if(waterVisible)
+#endif
+    drawReflections(cmd, wview);
   if(const auto& hud = hudCallbacks[size_t(HudStage::AfterReflections)])
     hud(cmd);
   if(camera.isInWater()) {
@@ -746,7 +805,9 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     drawUnderwater(cmd, wview);
     } else {
     cmd.setDebugMarker("Fog");
+#ifndef RGDS
     drawFog(cmd, wview);
+#endif
     }
 
   if(settings.aaEnabled) {
@@ -776,12 +837,19 @@ void Renderer::drawTonemapping(Attachment& result, Encoder<CommandBuffer>& cmd, 
   p.brightness = (settings.zVidBrightness - 0.5f)*0.1f;
   p.contrast   = std::max(1.5f - settings.zVidContrast, 0.01f);
   p.gamma      = p.gamma/std::max(2.0f*settings.zVidGamma,  0.01f);
+#ifdef RGDS
+  p.gamma *= 0.8f;
+#endif
 
   static float mul = 0.f;
   if(mul>0)
     p.mul = mul;
 
+#ifdef RGDS
+  auto& pso = shaders.tonemapping;
+#else
   auto& pso = (settings.vidResIndex==0) ? shaders.tonemapping : shaders.tonemappingUpscale;
+#endif
   cmd.setFramebuffer({ {result, Tempest::Discard, Tempest::Preserve} });
   cmd.setBinding(0, wview.sceneGlobals().uboGlobal[SceneGlobals::V_Main]);
   // This Lanczos implementation pairs adjacent weights using bilinear sampling.
@@ -831,6 +899,9 @@ void Renderer::drawCMAA2(Tempest::Attachment& result, Tempest::Encoder<Tempest::
   p.brightness = (settings.zVidBrightness - 0.5f)*0.1f;
   p.contrast   = std::max(1.5f - settings.zVidContrast, 0.01f);
   p.gamma      = p.gamma/std::max(2.0f*settings.zVidGamma,  0.01f);
+#ifdef RGDS
+  p.gamma *= 0.8f;
+#endif
 
   static float mul = 0.f;
   if(mul>0)
@@ -1753,7 +1824,11 @@ void Renderer::drawGBuffer(Encoder<CommandBuffer>& cmd, uint8_t fId, WorldView& 
   cmd.setDebugMarker("GBuffer");
   cmd.setFramebuffer({{gbufDiffuse, Tempest::Vec4(), Tempest::Preserve},
                       {gbufNormal,  Tempest::Vec4(), Tempest::Preserve}},
+#ifdef RGDS
+                     {zbuffer, 1.f, Tempest::Preserve});
+#else
                      {zbuffer, Tempest::Preserve, Tempest::Preserve});
+#endif
   view.drawGBuffer(cmd,fId);
   }
 
@@ -1919,9 +1994,12 @@ void Renderer::drawSky(Encoder<CommandBuffer>& cmd, const WorldView& wview) {
 
   auto& skyShader = sky.quality==VolumetricLQ ? shaders.sky : shaders.skySep;
   cmd.setBinding(0, scene.uboGlobal[SceneGlobals::V_Main]);
+#ifndef RGDS
   cmd.setBinding(1, sky.transLut,     sky.sampler);
   cmd.setBinding(2, sky.multiScatLut, sky.sampler);
+#endif
   cmd.setBinding(3, sky.viewLut,      sky.sampler);
+#ifndef RGDS
   cmd.setBinding(4, sky.fogLut3D,     Sampler::bilinear(ClampMode::ClampToEdge));
   if(sky.quality!=VolumetricLQ)
     cmd.setBinding(5, sky.fogLut3DMs, Sampler::bilinear(ClampMode::ClampToEdge));
@@ -1929,6 +2007,7 @@ void Renderer::drawSky(Encoder<CommandBuffer>& cmd, const WorldView& wview) {
   cmd.setBinding(7, *wview.sky().cloudsDay()  .lay[1], Sampler::trillinear());
   cmd.setBinding(8, *wview.sky().cloudsNight().lay[0], Sampler::trillinear());
   cmd.setBinding(9, *wview.sky().cloudsNight().lay[1], Sampler::trillinear());
+#endif
   cmd.setPipeline(skyShader);
   cmd.draw(nullptr, 0, 3);
   }
@@ -3046,6 +3125,11 @@ Size Renderer::internalResolution(Tempest::Size src) const {
      return src;
   if(settings.vidResIndex==1)
     return Size(3*src.w/4, 3*src.h/4);
+#ifdef RGDS
+  static const bool lowRes = std::getenv("RGDS_LOW_RES")!=nullptr;
+  if(lowRes)
+    return Size(src.w*2/5, src.h*2/5);
+#endif
   return Size(src.w/2, src.h/2);
   }
 

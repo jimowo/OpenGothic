@@ -211,6 +211,12 @@ class Renderer final {
       Tempest::Sampler       sampler = Tempest::Sampler::bilinear();
 
       bool                   lutIsInitialized = false;
+#ifdef RGDS
+      uint32_t               nextUpdate = 0;
+      bool                   updateLight = true;
+      uint32_t               skyRow = 0;
+      Tempest::Attachment    pendingView;
+#endif
       Tempest::Attachment    transLut, multiScatLut, viewLut, viewCldLut;
       Tempest::StorageImage  cloudsLut, fogLut3D, fogLut3DMs;
       Tempest::StorageImage  occlusionLut, irradianceLut;

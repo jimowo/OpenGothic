@@ -769,7 +769,11 @@ uint8_t Npc::calcAniComb() const {
   }
 
 std::string_view Npc::displayName() const {
+#ifdef RGDS
+  return Resources::localized(hnpc->name[0]);
+#else
   return hnpc->name[0];
+#endif
   }
 
 Tempest::Vec3 Npc::displayPosition() const {
@@ -2314,6 +2318,22 @@ void Npc::tick(uint64_t dt) {
   if(dbg && !isPlayer() && hnpc->id!=kId)
     return;
 
+#ifdef RGDS
+  // Stagger distant simulation outside the 120 m render range. Keep the
+  // elapsed time, and immediately catch up when an actor becomes relevant.
+  const auto* pl = owner.player();
+  if(aiPolicy==NpcProcessPolicy::AiFar2 && pl!=nullptr && qDistTo(*pl)>12000.f*12000.f &&
+     currentTarget==nullptr && !isInAir() && !isCasting() && !haveOutput()) {
+    const uint64_t phase = (uint32_t(hnpc->id) & 7u)*40;
+    const uint64_t now = owner.tickCount()+phase;
+    if(now/320==(now-dt)/320) {
+      deferredMs += dt;
+      return;
+      }
+    }
+  dt += deferredMs;
+  deferredMs = 0;
+#endif
   assert(go2.flag!=GoToHint::GT_Enemy && go2.flag!=GoToHint::GT_EnemyG);
 
   if(!isDead()) {
@@ -4768,6 +4788,19 @@ void Npc::updateTransform() {
   }
 
 void Npc::updateAnimation(uint64_t dt, bool force) {
+#ifdef RGDS
+  if(!force && deferredMs!=0)
+    return;
+  // Sample distant poses less often. Use the absolute animation clock to
+  // catch up and keep AI, movement and event processing on the regular tick.
+  if(!force && aiPolicy==NpcProcessPolicy::AiFar2 && currentTarget==nullptr &&
+     !isCasting() && !haveOutput() && !isInAir()) {
+    const auto phase = (uint32_t(hnpc->id)&3u)*20;
+    const auto now = owner.tickCount()+phase;
+    if(now/80==(now-dt)/80)
+      return;
+    }
+#endif
   const auto camera = Gothic::inst().camera();
   if(isPlayer() && camera!=nullptr && camera->isFree())
     dt = 0;

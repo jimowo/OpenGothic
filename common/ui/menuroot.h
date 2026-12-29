@@ -49,7 +49,7 @@ class MenuRoot : public Tempest::Widget {
 
     Tempest::Event::KeyType                cheatCode[6] = {};
     bool                                   showVersionHint = false;
-#if defined(__MOBILE_PLATFORM__)
+#if defined(__MOBILE_PLATFORM__) || defined(RGDS)
     Tempest::Point                         touchStart;
     bool                                   touchMoved = false;
 #endif

@@ -1,6 +1,10 @@
 #include "drawcommands.h"
+#include <bit>
 
 #include <Tempest/Log>
+#if defined(RGDS) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "graphics/mesh/submesh/animmesh.h"
 #include "graphics/mesh/submesh/staticmesh.h"
@@ -9,6 +13,7 @@
 #include "shaders.h"
 
 #include "gothic.h"
+#include "utils/workers.h"
 
 using namespace Tempest;
 
@@ -66,6 +71,9 @@ DrawCommands::~DrawCommands() {
   }
 
 bool DrawCommands::isViewEnabled(SceneGlobals::VisCamera viewport) const {
+#ifdef RGDS
+  if(viewport==SceneGlobals::V_HiZ) return false;
+#endif
   if(viewport==SceneGlobals::V_Vsm && !(vsmSupported && scene.vsmEnabled))
     return false;
   if(viewport==SceneGlobals::V_Shadow0 && scene.shadowMap[0]->size()==Size(1,1))
@@ -82,7 +90,11 @@ void DrawCommands::setBindings(Tempest::Encoder<CommandBuffer>& cmd, const DrawC
   const auto& bx  = cx.isBindless() ? nullBk : buckets.buckets()[bId];
 
   cmd.setBinding(L_Scene,    scene.uboGlobal[v]);
-  cmd.setBinding(L_Payload,  views[v].visClusters);
+#ifdef RGDS
+  cmd.setBinding(L_Payload, framePayload[frameId]);
+#else
+  cmd.setBinding(L_Payload, views[v].visClusters);
+#endif
   cmd.setBinding(L_Instance, owner.instanceSsbo());
   cmd.setBinding(L_Bucket,   buckets.ssbo());
 
@@ -91,11 +103,15 @@ void DrawCommands::setBindings(Tempest::Encoder<CommandBuffer>& cmd, const DrawC
     cmd.setBinding(L_Vbo, buckets.vbo());
     }
   else if(bx.staticMesh!=nullptr) {
+#ifndef RGDS
     cmd.setBinding(L_Ibo, bx.staticMesh->ibo8);
+#endif
     cmd.setBinding(L_Vbo, bx.staticMesh->vbo);
     }
   else {
+#ifndef RGDS
     cmd.setBinding(L_Ibo, bx.animMesh->ibo8);
+#endif
     cmd.setBinding(L_Vbo, bx.animMesh->vbo);
     }
 
@@ -180,6 +196,282 @@ void DrawCommands::addClusters(uint16_t cmdId, uint32_t meshletCount) {
   cmdDurtyBit = true;
   cmd[cmdId].maxPayload += meshletCount;
   }
+
+#ifdef RGDS
+// The frame slot has finished on the GPU before prepareMainView is called.
+// Keep depth from the opaque pass, before translucent surfaces and the UI.
+void DrawCommands::captureDepth(Encoder<CommandBuffer>& enc) {
+  auto& history = depth[frameId];
+  const auto& image = *scene.zbuffer;
+  if(image.format()!=TextureFormat::Depth32F || image.w()%8!=0 || image.h()%8!=0)
+    return;
+  const size_t bytes = image.w()*image.h()*sizeof(float);
+  if(history.buffer.byteSize()!=bytes)
+    history.buffer = Resources::device().ssbo(BufferHeap::Readback,Uninitialized,bytes);
+  history.width = image.w();
+  history.height = image.h();
+  history.view = scene.frustrum[SceneGlobals::V_Main].mat;
+  history.origin = scene.originLwc;
+  enc.setFramebuffer({});
+  enc.copy(image,0,history.buffer,0);
+  }
+
+bool DrawCommands::prepareDepth(const Frustrum& frustum) {
+  const auto& history = depth[frameId];
+  if(history.width!=frustum.width || history.height!=frustum.height || history.width==0)
+    return false;
+  // Project into the old view, so a turn only exposes new objects near
+  // the edge. A camera cut or large translation invalidates the history.
+  const float movementSq = (history.origin-scene.originLwc).quadLength();
+  if(movementSq>100.f*100.f)
+    return false;
+  cameraTravel = std::sqrt(movementSq);
+
+  depthPixels.resize(history.width*history.height);
+  Resources::device().readBytes(history.buffer,depthPixels.data(),history.buffer.byteSize());
+  const uint32_t width = history.width/8, height = history.height/8;
+  depthTiles.resize(width*height);
+  for(uint32_t y=0; y<height; ++y) {
+    for(uint32_t x=0; x<width; ++x) {
+      const auto* p = depthPixels.data()+8*(width*8*y+x);
+#if defined(__aarch64__)
+      auto largest = vdupq_n_f32(0);
+      for(uint32_t j=0; j<8; ++j) {
+        largest = vmaxq_f32(largest,vmaxq_f32(vld1q_f32(p),vld1q_f32(p+4)));
+        p += history.width;
+        }
+      depthTiles[y*width+x] = vmaxvq_f32(largest);
+#else
+      float largest = 0;
+      for(uint32_t j=0; j<8; ++j) {
+        largest = std::max(largest,*std::max_element(p,p+8));
+        p += history.width;
+        }
+      depthTiles[y*width+x] = largest;
+#endif
+      }
+    }
+  return true;
+  }
+
+bool DrawCommands::occluded(const Vec3& pos, float radius) const {
+  const auto& history = depth[frameId];
+  float x,y,z,w;
+  history.view.project(pos.x,pos.y,pos.z,1,x,y,z,w);
+  // Include the swept camera position when checking the previous depth.
+  radius += cameraTravel;
+  const float closest = w-radius;
+  if(closest<600.f || radius>0.45f*w)
+    return false;
+  const float invW = 1.f/w;
+  x *= invW;
+  y *= invW;
+  const auto& projection = scene.proj;
+  // Project the tangent rays of the swept sphere. For each axis the two
+  // extrema solve (slope*w - axis)^2 = radius^2*(1 + slope^2).
+  const float q = radius*invW;
+  const float k = 1.f/(1.f-q*q);
+  const auto extent = [&](float center, float focal) {
+    return q*k*std::sqrt(center*center+focal*focal*(1.f-q*q));
+    };
+  const float rx = extent(x,projection[0][0]);
+  const float ry = extent(y,projection[1][1]);
+  x *= k;
+  y *= k;
+  // Only use the old depth if the entire expanded rectangle was onscreen.
+  // Check partial edge tiles against their pixels to avoid treating a
+  // background pixel outside the projected sphere as a visible opening.
+  const int width = int(history.width), height = int(history.height);
+  const int left = int(std::floor((x-rx+1)*width*0.5f))-3;
+  const int right = int((x+rx+1)*width*0.5f)+3;
+  const int top = int(std::floor((y-ry+1)*height*0.5f))-3;
+  const int bottom = int((y+ry+1)*height*0.5f)+3;
+  if(left<0 || top<0 || right>=width || bottom>=height)
+    return false;
+
+  const float limit = projection[2][2]+projection[3][2]/(closest-150.f);
+  for(int j=top/8; j<=bottom/8; ++j) {
+    for(int i=left/8; i<=right/8; ++i) {
+      if(depthTiles[j*(width/8)+i]<limit)
+        continue;
+      const int x0 = std::max(left,i*8), x1 = std::min(right,i*8+7);
+      const int y0 = std::max(top,j*8), y1 = std::min(bottom,j*8+7);
+      if(x1-x0==7 && y1-y0==7)
+        return false;
+      for(int py=y0; py<=y1; ++py)
+        for(int px=x0; px<=x1; ++px)
+          if(!(depthPixels[py*width+px]<limit))
+            return false;
+      }
+    }
+  return true;
+  }
+
+// The G52 has no bindless material path. Cull on the CPU so that materials
+// with no visible instances need neither descriptor updates nor draw calls.
+void DrawCommands::prepareMainView(uint8_t fId) {
+  frameId = fId;
+  if(cmdDurtyBit) {
+    for(auto& old:lastPayload)
+      old.clear();
+    cmdDurtyBit = false;
+    ord.resize(cmd.size());
+    for(size_t i=0; i<cmd.size(); ++i)
+      ord[i] = &cmd[i];
+    std::sort(ord.begin(), ord.end(), [](const DrawCmd* a, const DrawCmd* b) {
+      return a->alpha < b->alpha;
+      });
+    }
+
+  for(auto& draw : cmd)
+    draw.visibleCount = 0;
+  const auto& frustum = scene.frustrum[SceneGlobals::V_Main];
+  const bool useDepth = prepareDepth(frustum);
+#if defined(__aarch64__)
+  // Test the four side planes together. Most clusters fail here, so
+  // keep the near/far tests off the hot path for rejected objects.
+  const auto sides = vld4q_f32(&frustum.f[0][0]);
+  const auto visible = [&](const DrawClusters::Cluster& c) {
+    auto d = vfmaq_n_f32(sides.val[3], sides.val[0], c.pos.x);
+    d = vfmaq_n_f32(d, sides.val[1], c.pos.y);
+    d = vfmaq_n_f32(d, sides.val[2], c.pos.z);
+    if(vminvq_f32(d)<=-c.r)
+      return false;
+    for(size_t i=4; i<6; ++i) {
+      const auto& plane = frustum.f[i];
+      if(plane[0]*c.pos.x + plane[1]*c.pos.y + plane[2]*c.pos.z + plane[3]<=-c.r)
+        return false;
+      }
+    return true;
+    };
+#else
+  const auto visible = [&](const DrawClusters::Cluster& c) {
+    return frustum.testPoint(c.pos, c.r);
+    };
+#endif
+  // Workers only read the world and write to their own lists. Accumulate
+  // draw counts on the render thread in the original cluster order.
+  const auto& materials = buckets.buckets();
+  const size_t parts = clusters.size()<8192 ? 1 : visibleClusters.size();
+  Workers::parallelTasks(parts,[&](size_t part) {
+    auto& list = visibleClusters[part];
+    list.clear();
+    const size_t first = clusters.size()*part/parts;
+    const size_t last = clusters.size()*(part+1)/parts;
+    for(size_t i=first; i<last; ++i) {
+      const auto& cluster = clusters[i];
+      if(cluster.r<=0 || !visible(cluster)) {
+        i += cluster.childCount;
+        continue;
+        }
+      if(cluster.childCount!=0)
+        continue;
+      const auto type = cmd[cluster.commandId].type;
+      if(useDepth && (type==Static || type==Landscape) && occluded(cluster.pos,cluster.r))
+        continue;
+      // Distant actors may be behind buildings. Expand the sphere to
+      // cover pose changes and the two frames of motion since the sample.
+      if(useDepth && (type==Animated || type==Movable || type==Morph) &&
+         occluded(cluster.pos,cluster.r+100.f))
+        continue;
+      if(type==Static && cluster.r<100.f && materials[cluster.bucketId].staticMesh->bbox.rConservative<100.f) {
+        const float distanceSq = (cluster.pos-scene.originLwc).quadLength();
+        if(distanceSq>3000.f*3000.f && cluster.r*cluster.r*100.f*100.f<distanceSq)
+          continue;
+        }
+      list.push_back(uint32_t(i));
+      }
+    });
+  for(size_t part=0; part<parts; ++part) {
+    for(auto i:visibleClusters[part]) {
+      const auto& cluster = clusters[i];
+      cmd[cluster.commandId].visibleCount += cluster.meshletCount;
+      }
+    }
+
+  maxPayload = 0;
+  for(auto& draw : cmd) {
+    draw.firstPayload = uint32_t(maxPayload);
+    maxPayload += draw.visibleCount;
+    draw.visibleCount = 0;
+    }
+  payload.resize(maxPayload);
+  for(size_t part=0; part<parts; ++part)
+  for(auto i : visibleClusters[part]) {
+    const auto& cluster = clusters[i];
+    auto& draw = cmd[cluster.commandId];
+    for(uint32_t m=0; m<cluster.meshletCount; ++m) {
+      payload[draw.firstPayload + draw.visibleCount] = {
+        cluster.instanceId, cluster.firstMeshlet+m, cluster.bucketId, 0
+        };
+      ++draw.visibleCount;
+      }
+    }
+  if(payload.empty())
+    return;
+  // Both buffers and the ranges are owned by the completed frame slot.
+  // Instance transforms update separately and do not affect the indices.
+  if(payload==lastPayload[fId])
+    return;
+  lastPayload[fId] = payload;
+  // A turn can reveal more meshes on every frame. Grow in steps so we
+  // don't allocate a Vulkan buffer for each small increase in visibility.
+  const size_t capacity = std::bit_ceil(payload.size());
+  if(indices.size()<capacity*PackedMesh::MaxInd)
+    indices.resize(capacity*PackedMesh::MaxInd);
+  uint32_t written = 0;
+  for(auto& draw:cmd) {
+    if(draw.visibleCount==0)
+      continue;
+    const auto& bucket = materials[draw.bucketId];
+    const auto& src = bucket.staticMesh!=nullptr ? bucket.staticMesh->meshletIndices : bucket.animMesh->meshletIndices;
+    auto& range = draw.ranges[fId];
+    range.offset = written;
+    for(uint32_t i=0; i<draw.visibleCount; ++i) {
+      const uint32_t meshlet = payload[draw.firstPayload+i][1];
+      const auto* data = src.data()+meshlet*(PackedMesh::MaxInd+1);
+      const uint32_t count = data[PackedMesh::MaxInd];
+      const uint32_t base = i*PackedMesh::MaxVert;
+      auto* dst = indices.data()+written;
+      uint32_t j = 0;
+#if defined(__aarch64__)
+      // Each source meshlet has a full 192 byte slot. The unused tail of
+      // the last vector is overwritten by the next meshlet.
+      const auto offset = vdupq_n_u32(base);
+      for(; j<count; j+=16) {
+        const auto bytes = vld1q_u8(data+j);
+        const auto lo = vmovl_u8(vget_low_u8(bytes));
+        const auto hi = vmovl_high_u8(bytes);
+        vst1q_u32(dst+j,    vaddw_u16(offset,vget_low_u16(lo)));
+        vst1q_u32(dst+j+4,  vaddw_high_u16(offset,lo));
+        vst1q_u32(dst+j+8,  vaddw_u16(offset,vget_low_u16(hi)));
+        vst1q_u32(dst+j+12, vaddw_high_u16(offset,hi));
+        }
+#else
+      for(; j<count; ++j)
+        dst[j] = base+data[j];
+#endif
+      written += count;
+      }
+    range.count = written-range.offset;
+    }
+  auto& indexBuffer = frameIndices[fId];
+  if(indexBuffer.size()<written)
+    indexBuffer = Resources::device().ibo(BufferHeap::Upload, indices);
+  else
+    indexBuffer.update(indices.data(),0,written*sizeof(uint32_t));
+  auto& buffer = framePayload[fId];
+  if(buffer.byteSize()<payload.size()*sizeof(payload[0]))
+    buffer = Resources::device().ssbo(BufferHeap::Upload, Uninitialized, capacity*sizeof(payload[0]));
+  buffer.update(payload);
+  }
+
+bool DrawCommands::hasVisible(Material::AlphaFunc alpha) const {
+  return std::any_of(cmd.begin(),cmd.end(),[alpha](const DrawCmd& draw) {
+    return draw.alpha==alpha && draw.visibleCount>0;
+    });
+  }
+#endif
 
 void DrawCommands::commit(Encoder<CommandBuffer>& enc) {
   bool cmdChg = false;
@@ -292,10 +584,12 @@ void DrawCommands::visibilityPass(Encoder<CommandBuffer>& cmd, int pass) {
     push.znear        = scene.znear;
 
     auto* pso = &Shaders::inst().visibilityPassSh;
+#ifndef RGDS
     if(viewport==SceneGlobals::V_Main)
       pso = &Shaders::inst().visibilityPassHiZ;
     else if(viewport==SceneGlobals::V_HiZ)
       pso = &Shaders::inst().visibilityPassHiZCr;
+#endif
 
     cmd.setBinding(T_Scene,    scene.uboGlobal[viewport]);
     cmd.setBinding(T_Payload,  view.visClusters);
@@ -440,14 +734,21 @@ void DrawCommands::drawCommon(Tempest::Encoder<Tempest::CommandBuffer>& cmd, Sce
     return f < r->alpha;
     });
 
+#ifndef RGDS
   auto& view = views[viewId];
+#endif
   for(auto i=b; i!=e; ++i) {
     auto& cx = **i;
     if(cx.alpha!=func)
       continue;
 
+#ifdef RGDS
+    if(cx.visibleCount==0)
+      continue;
+#else
     if(cx.maxPayload==0)
       continue;
+#endif
 
     const RenderPipeline* pso = nullptr;
     switch(viewId) {
@@ -466,15 +767,20 @@ void DrawCommands::drawCommon(Tempest::Encoder<Tempest::CommandBuffer>& cmd, Sce
     if(pso==nullptr)
       continue;
 
-    auto id  = size_t(std::distance(this->cmd.data(), &cx));
     push.firstMeshlet = cx.firstPayload;
     push.meshletCount = cx.maxPayload;
 
     setBindings(cmd, cx, viewId);
     cmd.setPushData(push);
     cmd.setPipeline(*pso);
+#ifdef RGDS
+    const auto& range = cx.ranges[frameId];
+    cmd.draw(nullptr, frameIndices[frameId], range.offset, range.count);
+#else
+    auto id = size_t(std::distance(this->cmd.data(), &cx));
     if(cx.isMeshShader())
       cmd.dispatchMeshIndirect(view.indirectCmd, sizeof(IndirectCmd)*id + sizeof(uint32_t)); else
       cmd.drawIndirect(view.indirectCmd, sizeof(IndirectCmd)*id);
+#endif
     }
   }

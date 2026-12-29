@@ -17,7 +17,11 @@ layout(binding  = 3) uniform sampler2D cloudsLUT;
 
 layout(location = 0) out vec4 outColor;
 
+#if defined(RGDS)
+const int numScatteringSteps = 12;
+#else
 const int numScatteringSteps = 32;
+#endif
 
 vec3 raymarchScattering(vec3 pos, vec3 rayDir, vec3 sunDir, float tMax) {
   const float cosTheta      = dot(rayDir, sunDir);

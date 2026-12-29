@@ -1,4 +1,7 @@
 #include "item.h"
+#ifdef RGDS
+#include "resources.h"
+#endif
 
 #include <Tempest/Log>
 
@@ -203,11 +206,19 @@ bool Item::isDynamic() const {
   }
 
 std::string_view Item::displayName() const {
+#ifdef RGDS
+  return Resources::localized(hitem->name);
+#else
   return hitem->name;
+#endif
   }
 
 std::string_view Item::description() const {
+#ifdef RGDS
+  return Resources::localized(hitem->description);
+#else
   return hitem->description;
+#endif
   }
 
 Vec3 Item::displayPosition() const {
@@ -327,7 +338,11 @@ size_t Item::count() const {
   }
 
 std::string_view Item::uiText(size_t id) const {
+#ifdef RGDS
+  return Resources::localized(hitem->text[id]);
+#else
   return hitem->text[id];
+#endif
   }
 
 int32_t Item::uiValue(size_t id) const {

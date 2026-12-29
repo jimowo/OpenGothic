@@ -5,6 +5,7 @@
 #include <Tempest/MemReader>
 #include <Tempest/MemWriter>
 #include <cctype>
+#include <cstdlib>
 
 #include "utils/string_frm.h"
 #include "worldstatestorage.h"
@@ -109,6 +110,21 @@ GameSession::GameSession(std::string file) {
   wrld->postInit();
 
   wrld->triggerOnStart(true);
+#ifdef RGDS
+  if(std::getenv("RGDS_HEADLESS") && wrld->player()!=nullptr) {
+    if(auto name = std::getenv("RGDS_TEST_WP")) {
+      auto wp = wrld->findPoint(name);
+      if(wp==nullptr)
+        throw std::runtime_error("Unknown test waypoint");
+      auto& player = *wrld->player();
+      player.attachToPoint(wp);
+      player.setPosition(wp->groundPos);
+      player.setDirection(wp->direction());
+      player.updateTransform();
+      Log::i("RGDS test waypoint ",name);
+      }
+    }
+#endif
   cam->reset(wrld->player());
   Gothic::inst().setLoadingProgress(96);
   ticks = 1;

@@ -21,6 +21,11 @@
 
 #include <vector>
 #include <thread>
+#ifdef RGDS
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#endif
 
 #include "world/world.h"
 #include "world/focus.h"
@@ -114,7 +119,29 @@ class MainWindow : public Tempest::Window {
       };
 
     Tempest::Device&      device;
+#ifdef RGDS
+    Tempest::Attachment    output;
+    Tempest::StorageBuffer readback[Resources::MaxFramesInFlight];
+    using Clock = std::chrono::steady_clock;
+    struct Frame {
+      bool gameplay, pace;
+      Clock::time_point started, logicEnd, animEnd, encoded, submitted, waited, copied;
+      };
+    void updateAssistant();
+    void presentFrames();
+    void presentFrame(bool overlap);
+    Clock::duration cpuTime{};
+    std::thread presenter;
+    std::mutex presentMutex;
+    std::condition_variable presentWake;
+    Frame pending = {};
+    bool busy = false, stopping = false;
+    bool frameReady[Resources::MaxFramesInFlight] = {};
+    Clock::time_point nextFrame;
+    std::vector<uint32_t>  pixels;
+#else
     Tempest::Swapchain    swapchain;
+#endif
     Tempest::TextureAtlas atlas;
     Shaders               shaders;
     Renderer              renderer;

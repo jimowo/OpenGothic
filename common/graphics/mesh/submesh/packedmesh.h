@@ -22,6 +22,9 @@ class PackedMesh {
       MaxPrim = 64,
       MaxInd  = MaxPrim * 3,
       };
+#ifdef RGDS
+    static std::vector<uint8_t> compactIndices(const std::vector<uint8_t>& src);
+#endif
 
     enum PkgType {
       PK_Visual,

@@ -5,6 +5,9 @@
 #include <zenkit/Logger.hh>
 
 #include <Tempest/VulkanApi>
+#ifdef RGDS
+#include "rgds.h"
+#endif
 
 #if defined(_MSC_VER)
 #include <Tempest/DirectX12Api>
@@ -134,6 +137,9 @@ int main(int argc,const char** argv) {
   Workers::setThreadName("Main thread");
 
   CommandLine          cmd{argc,argv};
+#ifdef RGDS
+  if(!Tempest::RgdsApi::prepareDisplay()) return 2;
+#endif
   auto                 api     = mkApi(cmd);
   const auto           gpuName = selectDevice(*api);
   CrashLog::setGpu(gpuName);

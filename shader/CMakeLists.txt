@@ -56,8 +56,15 @@ function(add_shader OUTPUT SOURCE)
     list(APPEND VARS "-DWORKGROUP_SIZE=64")
   endif()
 
-  # debug info in shaders
-  if(${CMAKE_BUILD_TYPE} MATCHES "Debug")
+  # Mali compiler needs optimized SPIR-V without source-level debug records.
+  if(RGDS)
+    list(APPEND VARS "-Os" "-g0")
+    if("${OUTPUT}" STREQUAL "sky.frag" OR "${SOURCE}" STREQUAL "materials/main.frag"
+       OR "${OUTPUT}" STREQUAL "ambient_light.frag" OR "${OUTPUT}" STREQUAL "sky_view_lut.frag"
+       OR "${SOURCE}" STREQUAL "materials/main.vert")
+      list(APPEND VARS "-DRGDS")
+    endif()
+  elseif(${CMAKE_BUILD_TYPE} MATCHES "Debug")
     list(APPEND VARS "-g")
   else()
     list(APPEND VARS "-g")

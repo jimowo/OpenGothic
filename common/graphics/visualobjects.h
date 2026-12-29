@@ -82,6 +82,9 @@ class VisualObjects final {
     void drawTranslucent(Tempest::Encoder<Tempest::CommandBuffer>& cmd);
     void drawWater      (Tempest::Encoder<Tempest::CommandBuffer>& cmd);
     void drawGBuffer    (Tempest::Encoder<Tempest::CommandBuffer>& cmd);
+#ifdef RGDS
+    void captureDepth(Tempest::Encoder<Tempest::CommandBuffer>& cmd) { drawCmd.captureDepth(cmd); }
+#endif
     void drawShadow     (Tempest::Encoder<Tempest::CommandBuffer>& cmd, int layer);
     void drawVsm        (Tempest::Encoder<Tempest::CommandBuffer>& cmd);
     void drawHiZ        (Tempest::Encoder<Tempest::CommandBuffer>& cmd);
@@ -116,6 +119,7 @@ class VisualObjects final {
       DrawBuckets::Id     bucketId;
       uint16_t            cmdId     = uint16_t(-1);
       uint32_t            clusterId = 0;
+      uint32_t            clusterCount = 1;
       // uint32_t            bvhId     = 0;
       uint64_t            timeShift = 0;
 

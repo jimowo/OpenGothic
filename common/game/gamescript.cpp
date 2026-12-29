@@ -440,10 +440,29 @@ void GameScript::initSettings() {
 void GameScript::initDialogs() {
   loadDialogOU();
 
+#ifdef RGDS
+  infoIndexValid = false;
+  infoByNpc.clear();
+#endif
   dialogsInfo.clear();
   vm.enumerate_instances_by_class_name("C_INFO", [this](zenkit::DaedalusSymbol& sym){
     dialogsInfo.push_back(vm.init_instance<zenkit::IInfo>(&sym));
     });
+#ifdef RGDS
+  // DirectMemory owns the VM trap for mods. On the regular VM a script
+  // can still reassign C_INFO.NPC, so invalidate before it gets a reference.
+  auto* member = vm.find_symbol_by_name("C_INFO.NPC");
+  if(!dma && member!=nullptr) {
+    for(size_t i=0; i<dialogsInfo.size(); ++i)
+      infoByNpc[dialogsInfo[i]->npc].push_back(i);
+    vm.register_access_trap([this](zenkit::DaedalusSymbol& sym) {
+      infoIndexValid = false;
+      vm.push_reference(&sym);
+      });
+    member->set_access_trap_enable(true);
+    infoIndexValid = true;
+    }
+#endif
   }
 
 void GameScript::loadDialogOU() {
@@ -2564,7 +2583,21 @@ bool GameScript::npc_checkinfo(std::shared_ptr<zenkit::INpc> npcRef, int imp) {
 
   auto& pl  = hero->handle();
   auto& npc = n->handle();
+#ifdef RGDS
+  const auto candidates = infoByNpc.find(int32_t(npc.symbol_index()));
+  size_t next = 0;
+  for(size_t i=0; i<dialogsInfo.size(); ++i) {
+    // Conditions may change ownership while this loop is running. Continue
+    // in original script order from the next entry if the index was invalidated.
+    if(infoIndexValid) {
+      if(candidates==infoByNpc.end() || next==candidates->second.size())
+        break;
+      i = candidates->second[next++];
+      }
+    auto& info = dialogsInfo[i];
+#else
   for(auto& info:dialogsInfo) {
+#endif
     if(info->npc!=int32_t(npc.symbol_index()) || info->important!=imp)
       continue;
     bool npcKnowsInfo = doesNpcKnowInfo(pl,info->symbol_index());

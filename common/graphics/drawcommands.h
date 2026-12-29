@@ -2,6 +2,7 @@
 
 #include <Tempest/RenderPipeline>
 #include <Tempest/StorageBuffer>
+#include <array>
 #include <vector>
 
 #include "sceneglobals.h"
@@ -31,6 +32,14 @@ class DrawCommands {
       Material::AlphaFunc            alpha        = Material::Solid;
       uint32_t                       firstPayload = 0;
       uint32_t                       maxPayload   = 0;
+#ifdef RGDS
+      uint32_t                       visibleCount = 0;
+      struct IndexRange {
+        uint32_t offset = 0;
+        uint32_t count = 0;
+        };
+      IndexRange                     ranges[Resources::MaxFramesInFlight];
+#endif
 
       // bindfull only
       uint32_t                       bucketId     = 0;
@@ -50,6 +59,11 @@ class DrawCommands {
     size_t   maxMeshlets() const { return maxPayload; }
 
     void     commit(Tempest::Encoder<Tempest::CommandBuffer>& cmd);
+#ifdef RGDS
+    void     prepareMainView(uint8_t fId);
+    void     captureDepth(Tempest::Encoder<Tempest::CommandBuffer>& enc);
+    bool     hasVisible(Material::AlphaFunc alpha) const;
+#endif
     uint16_t commandId(const Material& m, Type type, uint32_t bucketId);
     void     addClusters(uint16_t cmdId, uint32_t meshletCount);
 
@@ -120,6 +134,26 @@ class DrawCommands {
     const SceneGlobals&      scene;
     size_t                   maxPayload = 0;
 
+#ifdef RGDS
+    struct DepthHistory {
+      Tempest::StorageBuffer buffer;
+      Tempest::Matrix4x4 view;
+      Tempest::Vec3 origin;
+      uint32_t width = 0, height = 0;
+      };
+    DepthHistory depth[Resources::MaxFramesInFlight];
+    std::vector<float> depthPixels, depthTiles;
+    float cameraTravel = 0.f;
+    bool prepareDepth(const Frustrum& frustum);
+    bool occluded(const Tempest::Vec3& pos, float radius) const;
+    std::array<std::vector<uint32_t>,4> visibleClusters;
+    std::vector<std::array<uint32_t,4>> payload;
+    Tempest::StorageBuffer   framePayload[Resources::MaxFramesInFlight];
+    Tempest::IndexBuffer<uint32_t> frameIndices[Resources::MaxFramesInFlight];
+    std::vector<uint32_t> indices;
+    std::vector<std::array<uint32_t,4>> lastPayload[Resources::MaxFramesInFlight];
+    uint8_t                  frameId = 0;
+#endif
     std::vector<DrawCmd>     cmd;
     std::vector<DrawCmd*>    ord;
     bool                     cmdDurtyBit = false;

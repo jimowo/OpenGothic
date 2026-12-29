@@ -295,6 +295,9 @@ Gothic::Gothic(GameModDescriptor desc) {
   }
 
 Gothic::~Gothic() {
+  // Sessions disconnect signals through Gothic::inst() during destruction.
+  pendingGame.reset();
+  game.reset();
   instance = nullptr;
   }
 

@@ -148,7 +148,11 @@ float Camera::zNear() const {
   }
 
 float Camera::zFar() const {
+#ifdef RGDS
+  static float far = 12000.0f;
+#else
   static float far = 100000.0f;
+#endif
   return far;
   }
 

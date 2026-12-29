@@ -33,6 +33,13 @@ class GthFont final {
     float                          scale     = 0;
     Tempest::Color                 color;
 
+#ifdef RGDS
+    struct Chinese;
+    std::shared_ptr<Chinese> chinese;
+    Tempest::Size drawChinese(Tempest::Painter* p, int x, int y, int w, int h,
+                              std::string_view txt, Tempest::AlignFlag align, int firstLine) const;
+    bool needsChinese(std::string_view text) const;
+#endif
     const uint8_t* getLine(const uint8_t* txt, int bw, int &width) const;
     const uint8_t* getWord(const uint8_t* txt, int &width, int &space) const;
 

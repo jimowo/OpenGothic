@@ -203,6 +203,7 @@ void vertexShader(const uvec4 task) {
   const uint  meshletId  = task.y;
   const uint  bucketId   = task.z;
 
+#if !defined(RGDS)
   const uvec2 mesh       = processMeshlet(meshletId, bucketId);
   const uint  vertCount  = mesh.x;
   const uint  primCount  = mesh.y;
@@ -212,13 +213,18 @@ void vertexShader(const uvec4 task) {
     gl_Position = vec4(uintBitsToFloat(0x7fc00000));
     return;
     }
+#endif
 
 #if defined(MAT_VARYINGS)
   bucketIdOut = bucketId;
 #endif
 
   Varyings var;
+#if defined(RGDS)
+  uint idx = gl_VertexIndex%MaxVert;
+#else
   uint idx = processPrimitive(meshletId, bucketId, laneID)[gl_VertexIndex%3];
+#endif
   vec4 pos = processVertex(var, instanceId, meshletId, bucketId, idx);
   gl_Position = pos;
 #if defined(MAT_VARYINGS)
@@ -280,7 +286,11 @@ void meshShader(const uvec4 task) {
 
 void main() {
 #if defined(GL_VERTEX_SHADER)
+#if defined(RGDS)
+  const uint workIndex = gl_VertexIndex/MaxVert;
+#else
   const uint workIndex = gl_InstanceIndex;
+#endif
 #else
   const uint workIndex = gl_WorkGroupID.x;
 #endif

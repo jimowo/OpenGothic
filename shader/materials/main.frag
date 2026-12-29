@@ -119,7 +119,11 @@ vec3 diffuseLight(float a) {
 #else
   float light  = lambert(norm);
 #endif
+#if defined(RGDS)
+  float shadow = 1.0;
+#else
   float shadow = calcShadow(vec4(shInp.pos,1), scene, textureSm0, textureSm1);
+#endif
 
   vec3  lcolor  = scene.sunColor * light * shadow;
   vec3  ambient = scene.ambient + (norm.y*0.25+0.75) * NightAmbient * Fd_Lambert;

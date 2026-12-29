@@ -108,8 +108,10 @@ uint32_t AsyncSpeech::messageTextTime(std::string_view text) const {
 void AsyncSpeech::tick(uint64_t now) {
   std::lock_guard lock(sync);
   gameTime = now;
+  // Keep a completed async load available across slow frames. The script
+  // expires entries before the NPCs can consume the previous tick's request.
   std::erase_if(entries,[now](const auto& e) {
-    return e->sound && now-e->lastUse>=100;
+    return e->sound && now-e->lastUse>=1000;
     });
   }
 

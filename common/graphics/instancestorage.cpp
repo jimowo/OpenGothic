@@ -59,6 +59,10 @@ void InstanceStorage::Id::set(const Tempest::Matrix4x4* mat) {
     return;
 
   auto data = reinterpret_cast<Matrix4x4*>(owner->dataCpu.data() + rgn.begin);
+#ifdef RGDS
+  if(std::memcmp(data, mat, rgn.asize)==0)
+    return;
+#endif
   std::memcpy(data, mat, rgn.asize);
 
   for(size_t i=0; i<rgn.asize; i+=blockSz)

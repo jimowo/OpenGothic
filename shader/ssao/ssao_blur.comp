@@ -14,7 +14,7 @@ const uint  LANE_SIZE     = gl_WorkGroupSize.x + KERNEL_RADIUS*2 + 1;
 const float blurSigma     = float(KERNEL_RADIUS) * 0.5;
 const float blurFalloff   = 1.0/(2.0*blurSigma*blurSigma);
 
-layout(binding  = 0) uniform writeonly image2D result;
+layout(binding = 0, r8) uniform writeonly image2D result;
 layout(binding  = 1, std140) uniform UboScene {
   SceneDesc scene;
   };

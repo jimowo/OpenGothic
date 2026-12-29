@@ -332,7 +332,7 @@ void VideoWidget::mouseDownEvent(Tempest::MouseEvent& event) {
     event.ignore();
     return;
     }
-#if defined(__MOBILE_PLATFORM__)
+#if defined(__MOBILE_PLATFORM__) || defined(RGDS)
   stopVideo();
 #endif
   }

@@ -95,6 +95,12 @@ void Shaders::setupOptions() {
     opts.doShadows = ShadowMethod::VirtualShadowMap;
   else
     opts.doShadows = ShadowMethod::ShadowMap;
+#ifdef RGDS
+  // The CPU builds a separate index range for each material bucket.
+  opts.doBindless = false;
+  opts.doMeshShading = false;
+  opts.doShadows = ShadowMethod::None;
+#endif
   }
 
 void Shaders::compileKeyShaders() {
@@ -106,21 +112,27 @@ void Shaders::compileShaders() noexcept {
   auto& device = Resources::device();
 
   copyBuf   = computeShader("copy.comp.sprv");
+#ifndef RGDS
   copyImg   = computeShader("copy_img.comp.sprv");
+#endif
   copy      = postEffect("copy");
 
   patch     = computeShader("patch.comp.sprv");
 
   stash     = postEffect("stash");
 
+#ifndef RGDS
   clusterInit         = computeShader("cluster_init.comp.sprv");
   clusterPatch        = computeShader("cluster_patch.comp.sprv");
   visibilityPassSh    = computeShader("visibility_pass.comp.sprv");
   visibilityPassHiZ   = computeShader("visibility_pass_hiz.comp.sprv");
   visibilityPassHiZCr = computeShader("visibility_pass_hiz_cr.comp.sprv");
+#endif
 
+#ifndef RGDS
   ssao                = computeShader("ssao.comp.sprv");
   ssaoBlur            = computeShader("ssao_blur.comp.sprv");
+#endif
 
   directLight      = postEffect("direct_light",    RenderState::ZTestMode::NoEqual);
   directLightSh    = postEffect("direct_light_sh", RenderState::ZTestMode::NoEqual);
@@ -140,8 +152,10 @@ void Shaders::compileShaders() noexcept {
   skyViewCldLut      = postEffect("sky_view_clouds_lut");
 
   fogViewLut3d       = computeShader("fog_view_lut.comp.sprv");
+#ifndef RGDS
   fogViewLutSep      = computeShader("fog_view_lut_sep.comp.sprv");
   fogOcclusion       = computeShader("fog3d.comp.sprv");
+#endif
 
   skyExposure        = computeShader("sky_exposure.comp.sprv");
   sky                = postEffect("sky");
@@ -218,6 +232,7 @@ void Shaders::compileShaders() noexcept {
   tonemapping        = postEffect("triangle_uv", "tonemapping",    RenderState::ZTestMode::Always);
   tonemappingUpscale = postEffect("triangle_uv", "tonemapping_up", RenderState::ZTestMode::Always);
 
+#ifndef RGDS
   cmaa2EdgeColor2x2Presets[uint32_t(AaPreset::OFF)]    = Tempest::ComputePipeline();
   cmaa2EdgeColor2x2Presets[uint32_t(AaPreset::MEDIUM)] = computeShader("cmaa2_edges_color2x2_quality_0.comp.sprv");
   cmaa2EdgeColor2x2Presets[uint32_t(AaPreset::ULTRA)]  = computeShader("cmaa2_edges_color2x2_quality_1.comp.sprv");
@@ -231,8 +246,11 @@ void Shaders::compileShaders() noexcept {
     cmaa2DeferredColorApply2x2 = device.pipeline(Tempest::Points,RenderState(),vs,fs);
   }
 
+#endif
+#ifndef RGDS
   hiZPot  = computeShader("hiz_pot.comp.sprv");
   hiZMip  = computeShader("hiz_mip.comp.sprv");
+#endif
 
   if(opts.doRayQuery) {
     rtDbg       = postEffect("triangle_uv", "rt_dbg", RenderState::ZTestMode::NoEqual);
@@ -254,7 +272,7 @@ void Shaders::compileShaders() noexcept {
     rtPathtrace = device.pipeline(Triangles,state,vs,fs);
     }
 
-  if(isGi3Supported()) {
+  if(isGi3Supported() && opts.doGi!=GiMethod::None) {
     swrtDbg = postEffect("triangle_uv", "swrt_dbg", RenderState::ZTestMode::NoEqual);
     RenderState state;
     state.setCullFaceMode(RenderState::CullMode::NoCull);
@@ -434,9 +452,11 @@ void Shaders::compileShaders() noexcept {
     rtsmDbg          = postEffect("rtsm_dbg", RenderState::ZTestMode::Always);
     }
 
+#ifndef RGDS
   swRaytracing    = computeShader("sw_raytracing.comp.sprv");
   swRaytracing8   = computeShader("sw_raytracing8.comp.sprv");
   swRaytracing64  = computeShader("sw_raytracing64.comp.sprv");
+#endif
 
   if(options().swRenderingPreset>0) {
     switch(options().swRenderingPreset) {
@@ -765,6 +785,9 @@ RenderPipeline Shaders::postEffect(std::string_view vsName, std::string_view fsN
   }
 
 ComputePipeline Shaders::computeShader(std::string_view name) {
+#ifdef RGDS
+  Log::i("RGDS shader ",name);
+#endif
   auto& device = Resources::device();
   auto  sh     = GothicShader::get(name);
   return device.pipeline(device.shader(sh.data,sh.len));
@@ -837,8 +860,10 @@ RenderPipeline Shaders::ambientLightShader(std::string_view name) {
   auto& device = Resources::device();
 
   RenderState state;
+#ifndef RGDS
   state.setBlendSource  (RenderState::BlendMode::One);
   state.setBlendDest    (RenderState::BlendMode::SrcAlpha); // debug
+#endif
   state.setZTestMode    (RenderState::ZTestMode::NoEqual);
   state.setZWriteEnabled(false);
 

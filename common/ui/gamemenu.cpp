@@ -1,4 +1,8 @@
 #include "gamemenu.h"
+#ifdef RGDS
+#include "assistant.h"
+#include "rgds.h"
+#endif
 #include "safearea.h"
 
 #include <Tempest/Painter>
@@ -239,12 +243,21 @@ struct GameMenu::SavNameDialog : Dialog {
       return;
       }
     if(e.key==Event::K_Return) {
+#ifdef RGDS
+      if(text.find_first_not_of(' ')==std::string::npos)
+        return;
+#endif
       accepted = true;
       close();
       return;
       }
     if(e.key==Event::K_Back && text.size()>0) {
-      text.pop_back();
+      size_t start = text.size()-1;
+#ifdef RGDS
+      while(start>0 && (uint8_t(text[start])&0xc0)==0x80)
+        --start;
+#endif
+      text.resize(start);
       return;
       }
 
@@ -894,7 +907,16 @@ void GameMenu::execSingle(Item &it, int slideDx, KeyCodec::Action hint) {
       if(it.savHdr.version==0)
         dlg.text = "";
       dlg.resize(owner.size());
+#ifdef RGDS
+      auto* assistant = RgdsApi::assistant();
+      if(assistant)
+        assistant->beginName(dlg.text);
+#endif
       dlg.exec();
+#ifdef RGDS
+      if(assistant)
+        assistant->endName();
+#endif
       ctrlInput = nullptr;
       if(!dlg.accepted)
         return;
@@ -1104,6 +1126,10 @@ void GameMenu::updateSavTitle(GameMenu::Item& sel) {
     reader.read(hdr);
     if(id!=0 || sel.handle->text[0].empty())
       sel.handle->text[0] = hdr.name;
+#ifdef RGDS
+    if(id==0)
+      sel.handle->text[0] = Resources::localized(sel.handle->text[0]);
+#endif
     sel.savHdr = std::move(hdr);
 
     if(reader.setEntry("priview.png"))
@@ -1141,6 +1167,12 @@ void GameMenu::updateSavThumb(GameMenu::Item &sel) {
 
 void GameMenu::updateVideo() {
   set("MENUITEM_VID_DEVICE_CHOICE",     Resources::renderer());
+#ifdef RGDS
+  if(Resources::hasFile("font.bin")) {
+    set("MENUITEM_VID_RESOLUTION_CHOICE", "原生|75%|50%");
+    return;
+    }
+#endif
   set("MENUITEM_VID_RESOLUTION_CHOICE", "full|upscale(75%)|upscale(half)");
   }
 
@@ -1165,16 +1197,31 @@ bool GameMenu::implUpdateSavThumb(GameMenu::Item& sel) {
   savThumb = Resources::loadTexturePm(sel.savPriview);
 
   set("MENUITEM_LOADSAVE_THUMBPIC",       &savThumb);
-  set("MENUITEM_LOADSAVE_LEVELNAME_VALUE",hdr.world);
+  std::string_view world = hdr.world;
+#ifdef RGDS
+  if(Resources::hasFile("font.bin"))
+    world = Rgds::worldName(world);
+#endif
+  set("MENUITEM_LOADSAVE_LEVELNAME_VALUE",world);
 
   std::snprintf(form,sizeof(form),"%d.%d.%d - %d:%02d",int(hdr.pcTime.tm_mday),int(hdr.pcTime.tm_mon+1),int(1900+hdr.pcTime.tm_year), int(hdr.pcTime.tm_hour),int(hdr.pcTime.tm_min));
   set("MENUITEM_LOADSAVE_DATETIME_VALUE", form);
 
-  std::snprintf(form,sizeof(form),"%d - %d:%02d",int(hdr.wrldTime.day()),int(hdr.wrldTime.hour()),int(hdr.wrldTime.minute()));
+  int day = int(hdr.wrldTime.day());
+#ifdef RGDS
+  if(Resources::hasFile("font.bin"))
+    ++day;
+#endif
+  std::snprintf(form,sizeof(form),"%d - %d:%02d",day,int(hdr.wrldTime.hour()),int(hdr.wrldTime.minute()));
   set("MENUITEM_LOADSAVE_GAMETIME_VALUE", form);
 
   auto mins = hdr.playTime/(60*1000);
-  std::snprintf(form,sizeof(form),"%dh %dmin",int(mins/60),int(mins%60));
+  const char* format = "%dh %dmin";
+#ifdef RGDS
+  if(Resources::hasFile("font.bin"))
+    format = "%d小时 %d分钟";
+#endif
+  std::snprintf(form,sizeof(form),format,int(mins/60),int(mins%60));
   set("MENUITEM_LOADSAVE_PLAYTIME_VALUE", form);
   return true;
   }
@@ -1295,6 +1342,10 @@ void GameMenu::updateValues() {
       }
     if(i.name=="MENU_ITEM_DAY") {
       i.handle->text[0] = std::to_string(time.day());
+#ifdef RGDS
+      if(Resources::hasFile("font.bin"))
+        i.handle->text[0] = std::to_string(time.day()+1);
+#endif
       }
     if(i.name=="MENU_ITEM_TIME") {
       char form[64]={};

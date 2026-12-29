@@ -10,6 +10,9 @@
 #include "game/gamescript.h"
 #include "camera.h"
 
+#ifdef RGDS
+namespace Rgds { struct Status; }
+#endif
 class Npc;
 class Interactive;
 class InventoryMenu;
@@ -33,6 +36,10 @@ class DialogMenu : public Tempest::Widget {
 
     bool isActive() const;
     bool hasContent() const;
+#ifdef RGDS
+    void assistantDialog(Rgds::Status& status) const;
+    void assistantSelect(int index, std::string_view title);
+#endif
 
     void print      (std::string_view msg);
     void printScreen(std::string_view msg, int x, int y, int time, const GthFont &font);

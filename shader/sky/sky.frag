@@ -100,6 +100,27 @@ void main() {
   const vec3 view   = viewVec();
   const vec3 sunDir = scene.sunDir;
 
+#if defined(RGDS)
+  // Approximate the two angles needed to look up the sky. The angular
+  // error is below the spacing of a 128 x 64 lookup table.
+  const vec3 ray = normalize(inverse(vec3(uv*2.0-1.0, 1.0)));
+  const float height = RPlanet + scene.plPosY;
+  const float horizon = safeacos(sqrt(max(0.0, height*height-RPlanet*RPlanet))/height);
+  const float y = clamp(ray.y, -1.0, 1.0);
+  const float a = abs(y);
+  const float arc = sqrt(1.0-a)*(1.5707288+a*(-0.2121144+a*(0.0742610-0.0187293*a)));
+  const float altitude = horizon - (y<0.0 ? M_PI-arc : arc);
+  const vec2 axis = vec2(dot(ray.xz,sunDir.xz), dot(ray.xz,vec2(-sunDir.z,sunDir.x)));
+  const vec2 mag = abs(axis);
+  const float t = min(mag.x,mag.y)/max(max(mag.x,mag.y),0.00001);
+  const float theta = t*(0.78539816+0.273*(1.0-t));
+  const float quadrant = mag.y>mag.x ? M_PI*0.5-theta : theta;
+  const float angle = axis.x<0.0 ? M_PI-quadrant : quadrant;
+  const float u = 0.5 + (axis.y<0.0 ? -angle : angle)/(2.0*M_PI);
+  const float v = 0.5 + 0.5*sign(altitude)*sqrt(abs(altitude)*2.0/M_PI);
+  vec3 lum = textureLod(skyLUT,vec2(u,v),0).rgb * scene.GSunIntensity * scene.exposure;
+  outColor = vec4(lum, 1.0);
+#else
   // accounted in additive fog later
   vec3  maxFog = textureLod(fogLut, vec3(uv, textureSize(fogLut,0).z-1), 0).rgb;
 #if defined(SEPARABLE)
@@ -115,4 +136,5 @@ void main() {
   lum *= scene.exposure;
   lum += dither(gl_FragCoord.xy, SKY_DITHER_TARGET_BITS);
   outColor = vec4(lum, tr);
+#endif
   }

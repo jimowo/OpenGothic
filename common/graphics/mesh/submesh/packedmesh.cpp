@@ -210,6 +210,24 @@ struct PackedMesh::PrimitiveHeap {
     }
   };
 
+#ifdef RGDS
+std::vector<uint8_t> PackedMesh::compactIndices(const std::vector<uint8_t>& src) {
+  const size_t count = src.size()/(MaxPrim*4);
+  std::vector<uint8_t> out(count*(MaxInd+1));
+  for(size_t m=0; m<count; ++m) {
+    const auto* data = src.data()+m*MaxPrim*4;
+    const auto* last = data+(MaxPrim-1)*4;
+    auto* dst = out.data()+m*(MaxInd+1);
+    // Partial meshlets store the triangle count in the last dummy face.
+    const uint32_t n = last[0]==last[1] && last[2]<MaxPrim ? last[2] : uint32_t(MaxPrim);
+    dst[MaxInd] = uint8_t(n*3);
+    for(uint32_t j=0; j<n; ++j)
+      std::memcpy(dst+3*j, data+4*j, 3);
+    }
+  return out;
+  }
+#endif
+
 void PackedMesh::Meshlet::flush(std::vector<Vertex>& vertices,
                                 std::vector<uint32_t>& indices,
                                 std::vector<uint8_t>& indices8,
@@ -1018,8 +1036,13 @@ void PackedMesh::packMeshletsObj(const zenkit::MultiResolutionMesh& mesh, PkgTyp
       meshlets[i].updateBounds(mesh);
 
     pack.iboOffset = indices.size();
-    for(auto& i:meshlets)
+    for(auto& i:meshlets) {
       i.flush(vertices,verticesA,indices,indices8,vId,mesh.positions,sm.wedges,skeletal);
+#ifdef RGDS
+      if(skeletal==nullptr && i.indSz!=0)
+        meshletBounds.push_back(i.bounds);
+#endif
+      }
     pack.iboLength = indices.size() - pack.iboOffset;
 
     //dbgUtilization(meshlets);

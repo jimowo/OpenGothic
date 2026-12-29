@@ -34,6 +34,7 @@
 #include "utils/string_frm.h"
 
 #include <dmusic.h>
+#include <cstdlib>
 
 using namespace Tempest;
 
@@ -161,6 +162,32 @@ void Resources::mountVdfs(const std::vector<std::u16string>& vdfs) {
 void Resources::mountWork(const std::filesystem::path& path) {
   inst->gothicAssets.mkdir("/_work");
   inst->gothicAssets.mount_host(path, "/_work", zenkit::VfsOverwriteBehavior::NONE);
+#ifdef RGDS
+  if(const char* zh = std::getenv("RGDS_ZH")) {
+    const std::filesystem::path dir(zh);
+    if(std::filesystem::is_regular_file(dir/"GOTHIC.DAT") &&
+       std::filesystem::is_regular_file(dir/"MENU.DAT") &&
+       std::filesystem::is_regular_file(dir/"OU.BIN") &&
+       std::filesystem::is_regular_file(dir/"font.bin")) {
+      inst->gothicAssets.mount_host(dir, "/", zenkit::VfsOverwriteBehavior::ALL);
+      auto strings = getFileData("strings.bin");
+      std::string_view data(reinterpret_cast<const char*>(strings.data()),strings.size());
+      while(!data.empty()) {
+        auto end = data.find('\0');
+        if(end==data.npos)
+          break;
+        auto key = data.substr(0,end);
+        data.remove_prefix(end+1);
+        end = data.find('\0');
+        if(end==data.npos)
+          break;
+        inst->translations.emplace(key,data.substr(0,end));
+        data.remove_prefix(end+1);
+        }
+      Log::i("RGDS Chinese overlay: ",zh);
+      }
+    }
+#endif
   }
 
 void Resources::unloadAll() {
@@ -187,6 +214,13 @@ Resources::~Resources() {
   DmLoader_release(dmLoader);
   inst=nullptr;
   }
+
+#ifdef RGDS
+std::string_view Resources::localized(std::string_view text) {
+  auto it = inst->translations.find(text);
+  return it==inst->translations.end() ? text : std::string_view(it->second);
+  }
+#endif
 
 bool Resources::hasFile(std::string_view name) {
   std::lock_guard<std::recursive_mutex> g(inst->sync);
@@ -384,6 +418,16 @@ Texture2d Resources::implLoadTextureUncached(std::string_view name, bool forceMi
          tex.format() == zenkit::TextureFormat::DXT3 ||
          tex.format() == zenkit::TextureFormat::DXT4 ||
          tex.format() == zenkit::TextureFormat::DXT5) {
+#ifdef RGDS
+        // The G52 expands BC textures to RGBA. Use the original lower mip for large world materials.
+        if(tex.mipmaps()>1 && std::max(tex.width(),tex.height())>=256 &&
+           std::min(tex.width(),tex.height())>=8) {
+          auto rgba = tex.as_rgba8(1);
+          Pixmap pm(tex.mipmap_width(1),tex.mipmap_height(1),TextureFormat::RGBA8);
+          std::memcpy(pm.data(),rgba.data(),rgba.size());
+          return dev.texture(pm,true);
+          }
+#endif
         auto dds = zenkit::to_dds(tex);
         auto ddsRead = zenkit::Read::from(dds);
 
@@ -736,6 +780,10 @@ GthFont &Resources::implLoadFont(std::string_view name, FontType type, const flo
     case FontType::Normal:
     case FontType::Hi:
       color = Tempest::Color(1.f);
+#ifdef RGDS
+      if(type==FontType::Normal && Resources::hasFile("font.bin"))
+        color = Tempest::Color(1.f,0.86f,0.65f,1.f);
+#endif
       break;
     case FontType::Disabled:
       color = Tempest::Color(1.f,1.f,1.f,0.6f);

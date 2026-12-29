@@ -1,4 +1,7 @@
 #include "dialogmenu.h"
+#ifdef RGDS
+#include "assistant.h"
+#endif
 #include "safearea.h"
 
 #include <Tempest/Painter>
@@ -268,6 +271,28 @@ bool DialogMenu::aiClose() {
   update();
   return true;
   }
+
+#ifdef RGDS
+void DialogMenu::assistantDialog(Rgds::Status& status) const {
+  if(other!=nullptr)
+    status.focus = other->displayName();
+  if(current.time>0 && haveToShowSubtitles(curentIsPl))
+    status.speech = current.txt;
+  if(isChoiceMenuActive()) {
+    status.choice = dlgSel;
+    for(const auto& entry:choice)
+      status.choices.emplace_back(entry.title);
+    }
+  }
+
+void DialogMenu::assistantSelect(int index, std::string_view title) {
+  if(isChoiceMenuActive() && size_t(index)<choice.size() && choice[size_t(index)].title==title) {
+    dlgSel = size_t(index);
+    onSelect();
+    update();
+    }
+  }
+#endif
 
 bool DialogMenu::isActive() const {
   return (state!=State::Idle) || current.time>0;

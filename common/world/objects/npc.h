@@ -604,6 +604,9 @@ class Npc final {
 
     uint64_t                       aiOutputBarrier=0;
     NpcProcessPolicy               aiPolicy=NpcProcessPolicy::AiNormal;
+#ifdef RGDS
+    uint64_t                       deferredMs = 0;
+#endif
     AiState                        aiState;
     ScriptFn                       aiPrevState;
     AiQueue                        aiQueue;

@@ -136,7 +136,7 @@ void MenuRoot::mouseDownEvent(MouseEvent& event) {
     popMenu();
     return;
     }
-#if defined(__MOBILE_PLATFORM__)
+#if defined(__MOBILE_PLATFORM__) || defined(RGDS)
   touchStart = event.pos();
   touchMoved = false;
   current->onBeginTouch(touchStart-current->pos());
@@ -146,7 +146,7 @@ void MenuRoot::mouseDownEvent(MouseEvent& event) {
   }
 
 void MenuRoot::mouseDragEvent(MouseEvent& event) {
-#if defined(__MOBILE_PLATFORM__)
+#if defined(__MOBILE_PLATFORM__) || defined(RGDS)
   if(current==nullptr)
     return;
   const int step = std::max(1, int(20.f*Gothic::interfaceScale(this)));
@@ -159,7 +159,7 @@ void MenuRoot::mouseDragEvent(MouseEvent& event) {
   }
 
 void MenuRoot::mouseUpEvent(MouseEvent& event) {
-#if defined(__MOBILE_PLATFORM__)
+#if defined(__MOBILE_PLATFORM__) || defined(RGDS)
   if(current==nullptr)
     return;
   mouseDragEvent(event);

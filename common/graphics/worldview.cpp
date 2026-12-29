@@ -56,7 +56,9 @@ void WorldView::preFrameUpdate(const Camera& camera, uint64_t tickCount, uint8_t
 
   pfxGroup.setViewerPos(camera.originLwc());
   pfxGroup.tick(tickCount);
+#ifndef RGDS
   gLights.tick(tickCount);
+#endif
   sGlobal.setTime(tickCount);
   sGlobal.commitUbo(fId);
 
@@ -66,7 +68,9 @@ void WorldView::preFrameUpdate(const Camera& camera, uint64_t tickCount, uint8_t
 
 void WorldView::prepareGlobals(Tempest::Encoder<Tempest::CommandBuffer>& cmd, uint8_t fId) {
   sGlobal.prepareGlobals(cmd, fId);
+#ifndef RGDS
   gLights.prepareGlobals(cmd, fId);
+#endif
   visuals.prepareGlobals(cmd, fId);
   }
 
@@ -142,6 +146,9 @@ void WorldView::drawVsm(Tempest::Encoder<Tempest::CommandBuffer>& cmd) {
 void WorldView::drawGBuffer(Tempest::Encoder<CommandBuffer>& cmd, uint8_t fId) {
   visuals.drawGBuffer(cmd);
   pfxGroup.drawGBuffer(cmd, fId);
+#ifdef RGDS
+  visuals.captureDepth(cmd);
+#endif
   }
 
 void WorldView::drawWater(Tempest::Encoder<Tempest::CommandBuffer>& cmd) {
@@ -237,10 +244,14 @@ const Tempest::StorageBuffer& WorldView::instanceSsbo() const {
 
 bool WorldView::updateLights(const gtime gameTime) {
   gSky.updateLight(gameTime);
+#ifdef RGDS
+  return false;
+#else
   if(!gLights.updateLights())
     return false;
   sGlobal.lights = &gLights.lightsSsbo();
   return true;
+#endif
   }
 
 bool WorldView::updateRtScene() {
