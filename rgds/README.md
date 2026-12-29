@@ -79,17 +79,21 @@ RG DS 渲染路径先在 CPU 上筛选可见物体，再按材质提交绘制命
 
 ## 构建和部署
 
-在 Windows PowerShell 7 下进入本仓库的 `rgds` 目录，使用仓库同级目录的 `rgds-sdk` 和 `xj-rgds/deps/usr`。工具链使用 Zig、CMake、Ninja、ARM64 SDL2、libdrm、Vulkan 和 ALSA。`prepare.ps1` 会初始化引擎子模块并应用 `port/tempest.patch`。游戏资源和个人存档由玩家自行提供。
+在 Windows x64 上安装 PowerShell 7、Git、Python 3.12（含 pip）和 OpenSSH。使用正版 Steam 英文版《哥特王朝 II 黄金版》，掌机上安装 Peel3DS 并配置 SSH 密钥。以下示例使用 BananaOS 0.8.1、内核 7.2.7-banana，运行前请替换设备地址和游戏路径。
 
 ```powershell
-cd rgds
-python -m pip install Pillow==11.3.0
-pwsh -File prepare.ps1 -Chinese
-pwsh -File build.ps1 -Chinese
-pwsh -File deploy.ps1 -InstallData
+git clone --branch rgds --single-branch https://github.com/jimowo/OpenGothic.git
+cd OpenGothic/rgds
+$device = 'root@192.168.10.61'
+$game = 'D:/SteamLibrary/steamapps/common/Gothic II'
+pwsh -File prepare.ps1 -Chinese -Device $device
+pwsh -File build.ps1 -Chinese -Game $game
+pwsh -File deploy.ps1 -Device $device -Game $game -InstallData
 ```
 
-带 `-Chinese` 的准备步骤下载并校验指定版本的汉化包。构建时从本地正版游戏提取界面素材，生成中文字体图集及脚本至 `stage/gothic2/zh`。可以用 `-Python` 指定 Python 解释器，用 `-Game` 指定 Steam 安装目录。部署时自动复制已生成的汉化资源。
+`prepare.ps1` 初始化引擎子模块，给 Tempest 应用 `port/tempest.patch`，校验并下载 Vulkan 头文件、glslang 16.7.0 和 ARM64 ALSA 依赖。指定 `-Device` 时会在仓库同级的 `rgds-sdk` 中补齐 Zig 0.13.0、CMake 3.31.6、Ninja 1.11.1.4、SDL2 与 libdrm 头文件，并通过 SCP 从掌机读取 SDL2、libdrm 和 Peel3DS 的 Vulkan 链接库。已有完整 SDK 时可省略准备步骤的 `-Device`。自定义 SDK 或 Python 路径时，在准备和构建命令中使用相同的 `-Sdk` 或 `-Python`。
+
+`-Chinese` 会安装 Pillow 11.3.0，校验指定版本的汉化包，并在构建时从本地正版游戏提取界面素材，生成中文字体图集及脚本至 `stage/gothic2/zh`。部署时自动复制这六个文件。
 
 部署脚本会读取 Steam 本地缓存中的 `39510/library_600x900.jpg`，将封面转换为 300×450 PNG，安装到 `roms/ports/media/box`。仅更新封面时运行 `pwsh -File deploy.ps1 -CoverOnly`。可用 `-Cover` 指定图片路径。
 
