@@ -356,9 +356,15 @@ struct Display {
   }
 };
 using Key=Event::KeyType;
+constexpr Key gameButtons[] = {
+  Event::K_LAlt, Event::K_LControl, Event::K_Tab, Event::K_Space,
+  Event::K_R, Event::K_F, Event::K_X, Event::K_LShift,
+  Event::K_NoKey, Event::K_ESCAPE, Event::K_NoKey, Event::K_B, Event::K_M,
+  Event::K_3, Event::K_4, Event::K_1, Event::K_2
+};
 constexpr Key buttons[] = {
   Event::K_ESCAPE, Event::K_LControl, Event::K_Tab, Event::K_Space,
-  Event::K_Q, Event::K_E, Event::K_LAlt, Event::K_LShift,
+  Event::K_NoKey, Event::K_NoKey, Event::K_NoKey, Event::K_NoKey,
   Event::K_NoKey, Event::K_ESCAPE, Event::K_NoKey, Event::K_B, Event::K_M,
   Event::K_Up, Event::K_Down, Event::K_Left, Event::K_Right
 };
@@ -373,6 +379,9 @@ struct RgdsApi::Private {
   input_absinfo ax{}, ay{};
   bool touching=false, pressed=false;
   bool selectHeld=false, selectCombo=false;
+  bool gameplay=false, inventory=false;
+  std::array<Key,std::size(buttons)> pressedKey{};
+  std::array<bool,std::size(buttons)> pressedPad{};
   std::ifstream replay;
   unsigned nextTime=0, holdMs=0;
   std::string action;
@@ -464,6 +473,12 @@ int RgdsApi::implExec(AppCallBack& cb) {
   while(running) implProcessEvents(cb);
   return 0;
 }
+void RgdsApi::inputMode(bool gameplay, bool inventory) {
+  auto& p=*static_cast<RgdsApi&>(inst()).impl;
+  p.gameplay=gameplay;
+  p.inventory=inventory;
+}
+
 bool RgdsApi::pacedByDisplay() {
   const auto& d = static_cast<RgdsApi&>(inst()).impl->display;
   return d && d->sync && d->top.refresh<=Qa::panelFps+0.1;
@@ -544,8 +559,35 @@ void RgdsApi::implProcessEvents(AppCallBack& cb) {
         tapped[event.jbutton.button]=true;
     }
     auto down=[&](int i){return tapped[i] || SDL_JoystickGetButton(p.pad,i)!=0;};
-    for(int i=0; i<int(std::size(buttons)); ++i)
-      if(down(i)) keys[buttons[i]]=true;
+    static_assert(std::size(gameButtons)==std::size(buttons));
+    const bool select=down(8);
+    if(select && down(9)) {
+      p.selectCombo=true;
+      implExit();
+      return;
+    }
+    if(select && (down(4) || down(5))) {
+      p.selectCombo=true;
+      keys[Event::K_F5]=down(4);
+      keys[Event::K_F9]=down(5) && !down(4);
+    }
+    if(!select && p.selectHeld && !p.selectCombo)
+      keys[Event::K_L]=true;
+    if(!select && !down(4) && !down(5))
+      p.selectCombo=false;
+    p.selectHeld=select;
+    // Keep the original binding until release, even when B closes a menu.
+    for(int i=0; i<int(std::size(buttons)); ++i) {
+      const bool held=down(i);
+      if(held && !p.pressedPad[i]) {
+        p.pressedKey[i]=p.gameplay ? gameButtons[i] : buttons[i];
+        if(p.inventory && (i==4 || i==5))
+          p.pressedKey[i]=i==4 ? Event::K_3 : Event::K_4;
+      }
+      p.pressedPad[i]=held;
+      if(held && !(p.selectCombo && (i==4 || i==5)))
+        keys[p.pressedKey[i]]=true;
+    }
     int lx=SDL_JoystickGetAxis(p.pad,0), ly=SDL_JoystickGetAxis(p.pad,1);
     keys[Event::K_Up] |= ly < -10000;
     keys[Event::K_Down] |= ly > 10000;
@@ -556,19 +598,6 @@ void RgdsApi::implProcessEvents(AppCallBack& cb) {
       MouseEvent move(320+rx/1300,240+ry/1300);
       dispatchMouseMove(owner,move);
     }
-    // A tap opens the journal. A chord consumes Select until both keys are released.
-    const bool select=down(8);
-    if(select && down(9)) implExit();
-    if(select && (down(4)||down(5))) {
-      p.selectCombo=true;
-      keys[Event::K_Q]=keys[Event::K_E]=false;
-      keys[Event::K_F5]=down(4);
-      keys[Event::K_F9]=down(5) && !down(4);
-    }
-    if(!select && p.selectHeld && !p.selectCombo) keys[Event::K_L]=true;
-    if(!select && !down(4) && !down(5)) p.selectCombo=false;
-    if(p.selectCombo) keys[Event::K_Q]=keys[Event::K_E]=false;
-    p.selectHeld=select;
   }
   input_event ev{};
   while(p.touch>=0 && read(p.touch,&ev,sizeof(ev))==sizeof(ev)) {

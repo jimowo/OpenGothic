@@ -470,6 +470,11 @@ void InventoryMenu::onItemAction(uint8_t slotHint) {
   if(!it.isValid())
     return;
 
+#if defined(RGDS)
+  // Shoulder shortcuts must never consume an item or move goods in a trade.
+  if(slotHint!=Item::NSLOT && (state!=State::Equip || !it->isSpellOrRune()))
+    return;
+#endif
   if(state==State::Equip) {
     const size_t clsId = it->clsId();
     if(it.isEquipped() && slotHint==Item::NSLOT) {

@@ -1348,6 +1348,12 @@ void MainWindow::setFullscreen(bool fs) {
 
 #ifdef RGDS
 void MainWindow::updateAssistant() {
+  // Poll every frame, including single-screen play and English installations.
+  const bool playing = Gothic::inst().checkLoading()==Gothic::LoadState::Idle &&
+                       Gothic::inst().player()!=nullptr && !rootMenu.isActive() &&
+                       !video.isActive() && !chapter.isActive() && !document.isActive() &&
+                       !dialogs.isActive();
+  RgdsApi::inputMode(playing && !inventory.isActive(), playing && inventory.isActive());
   auto* assistant = RgdsApi::assistant();
   if(!assistant)
     return;
