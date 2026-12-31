@@ -630,6 +630,10 @@ void RgdsApi::implProcessEvents(AppCallBack& cb) {
           case A::Map: keys[Event::K_M]=true; break;
           case A::Journal: keys[Event::K_L]=true; break;
           case A::Inventory: keys[Event::K_Tab]=true; break;
+          case A::QuickSave:
+            if(p.gameplay && !keys[Event::K_F5] && !keys[Event::K_F9])
+              keys[Event::K_F12]=true;
+            break;
           case A::None: break;
         }
       }

@@ -314,7 +314,8 @@ void Assistant::bar(int y,int kind,int current,int maximum) {
 void Assistant::button(Rect rect,Control control,int value,std::string_view label,int size,uint32_t color) {
   buttons.push_back({rect,control,value});
   const bool lit=(inside && pressed==rect) || flash==rect;
-  if(name || lit) {
+  const bool save=control==Shortcut && value==QuickSave;
+  if(name || lit || save) {
     for(int y=0;y<rect.h;++y) {
       auto* row=pixels.data()+(rect.y+y)*width+rect.x;
       for(int x=0;x<rect.w;++x) {
@@ -325,7 +326,10 @@ void Assistant::button(Rect rect,Control control,int value,std::string_view labe
     }
   }
   const int y=rect.y+(rect.h-size)/2+(lit ? 2 : 0);
-  if(control==Quest || control==Choice)
+  if(save) {
+    center(rect.x+rect.w/2,y-10,label,lit ? 0xffffffff : color,size);
+    center(rect.x+rect.w/2,y+14,"1 号槽",lit ? ivory : gold,15);
+  } else if(control==Quest || control==Choice)
     text(left,y,label,lit ? 0xffffffff : color,size,right-left);
   else
     center(rect.x+rect.w/2,y,label,lit ? 0xffffffff : color,size);
@@ -529,8 +533,8 @@ const uint32_t* Assistant::redraw(uint32_t ms) {
   const bool game=state.mode==Status::Game;
   std::memcpy(pixels.data(),theme.data()+(game ? 0 : panelBytes),panelBytes);
   dirty=false;
-  if(state.mode==Status::Loading) {
-    center(432,212,"正在读取世界",gold,27);
+  if(state.mode==Status::Loading || state.mode==Status::Saving) {
+    center(432,212,state.mode==Status::Saving ? "正在保存" : "正在读取世界",gold,27);
     return pixels.data();
   }
   center(116,100,game ? state.clock : "乌鸦之夜",ivory,18);
@@ -545,9 +549,10 @@ const uint32_t* Assistant::redraw(uint32_t ms) {
       text(52,y,"▶",gold,18);
   }
   if(game) {
-    button({9,320,219,48},Shortcut,Map,"打开地图",20,gold);
-    button({9,369,219,50},Shortcut,Journal,"游戏日志",20,gold);
-    button({9,420,219,46},Shortcut,Inventory,"打开物品栏",20,gold);
+    button({10,320,105,68},Shortcut,Map,"打开地图",19,gold);
+    button({122,320,105,68},Shortcut,Journal,"游戏日志",19,gold);
+    button({10,396,105,68},Shortcut,Inventory,"物品栏",19,gold);
+    button({122,396,105,68},Shortcut,QuickSave,"快速存档",19,selectedColor);
     if(page==Character)
       character();
     else

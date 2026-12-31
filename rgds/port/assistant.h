@@ -7,7 +7,7 @@ namespace Rgds {
 std::string_view worldName(std::string_view world);
 
 struct Status {
-  enum Mode { Menu, Loading, Game, Dialog, Items, Document } mode = Menu;
+  enum Mode { Menu, Loading, Saving, Game, Dialog, Items, Document } mode = Menu;
   std::string location, focus, clock;
   int health=0, maxHealth=0, mana=0, maxMana=0, xp=0, nextXp=0;
   int level=0, strength=0, dexterity=0, learning=0;
@@ -25,7 +25,7 @@ struct Status {
 
 class Assistant {
   public:
-    enum Action { None, Up, Down, Confirm, Back, Map, Journal, Inventory, SaveName };
+    enum Action { None, Up, Down, Confirm, Back, Map, Journal, Inventory, QuickSave, SaveName };
     bool init(std::vector<uint8_t> font, std::vector<uint8_t> art);
     bool due(uint32_t ms);
     void update(Status status);

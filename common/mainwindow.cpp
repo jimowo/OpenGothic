@@ -9,6 +9,7 @@ namespace Qa = Rgds::Qa;
 #include "assistant.h"
 #include "world/objects/item.h"
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sys/resource.h>
@@ -473,6 +474,16 @@ void MainWindow::keyDownEvent(KeyEvent &event) {
     event.accept();
     return;
     }
+  if(event.key==Event::K_F12) {
+    // The first manual slot is 1. Keep the F5/F9 pair on the separate slot 0.
+    auto& game = Gothic::inst();
+    if(game.isInGameAndAlive() && !game.isPause() && !rootMenu.isActive() &&
+       !inventory.isActive() && !dialogs.isActive() && !document.isActive() &&
+       !chapter.isActive() && !video.isActive())
+      game.save("save_slot_1.sav", Resources::localized("Quick save"));
+    event.accept();
+    return;
+    }
   if(event.key==Event::K_LControl && (rootMenu.isActive() || dialogs.isActive() || inventory.isActive())) {
     KeyEvent confirm(Event::K_Return);
     keyDownEvent(confirm);
@@ -578,7 +589,7 @@ void MainWindow::keyRepeatEvent(KeyEvent& event) {
 
 void MainWindow::keyUpEvent(KeyEvent &event) {
 #ifdef RGDS
-  if(Gothic::inst().checkLoading()!=Gothic::LoadState::Idle) {
+  if(event.key==Event::K_F12 || Gothic::inst().checkLoading()!=Gothic::LoadState::Idle) {
     event.accept();
     return;
     }
@@ -1218,11 +1229,28 @@ void MainWindow::saveGame(std::string_view slot, std::string_view name) {
     if(!game)
       return std::move(game);
 
-    {
-    Tempest::WFile  f(slot);
-    Serialize      s(f);
-    game->save(s,name,pm);
-    }
+    const auto writeSave = [&](std::string_view path) {
+      Tempest::WFile f(path);
+      Serialize      s(f);
+      game->save(s,name,pm);
+      };
+#if defined(RGDS)
+    if(slot=="save_slot_1.sav") {
+      // Serialize finalizes and flushes the archive on destruction.
+      const auto tmp = slot + ".tmp";
+      try {
+        writeSave(tmp);
+        if(std::rename(tmp.c_str(),slot.c_str())!=0)
+          throw std::runtime_error("unable to replace first save slot");
+        }
+      catch(...) {
+        std::remove(tmp.c_str());
+        throw;
+        }
+      }
+    else
+#endif
+      writeSave(slot);
 
     // no print yet, because threading
     // gothic.print("Game saved");
@@ -1364,8 +1392,9 @@ void MainWindow::updateAssistant() {
     return;
   auto& game = Gothic::inst();
   Rgds::Status s;
-  if(game.checkLoading()!=Gothic::LoadState::Idle) {
-    s.mode = Rgds::Status::Loading;
+  if(auto state = game.checkLoading(); state!=Gothic::LoadState::Idle) {
+    s.mode = state==Gothic::LoadState::Saving || state==Gothic::LoadState::FailedSave ?
+             Rgds::Status::Saving : Rgds::Status::Loading;
     }
   else if(auto* pl = game.player(); pl && !rootMenu.isActive() && !video.isActive()) {
     s.mode = inventory.isActive() ? Rgds::Status::Items :
