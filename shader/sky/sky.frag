@@ -25,6 +25,10 @@ layout(binding = 8) uniform sampler2D textureNightL0;
 layout(binding = 9) uniform sampler2D textureNightL1;
 
 layout(location = 0) out vec4 outColor;
+#if defined(QA_STASH)
+layout(location = 1) out vec4 outOpaque;
+layout(location = 2) out float outDepth;
+#endif
 
 vec3 inverse(vec3 pos) {
   vec4 ret = scene.viewProjectLwcInv*vec4(pos,1.0);
@@ -120,6 +124,11 @@ void main() {
   const float v = 0.5 + 0.5*sign(altitude)*sqrt(abs(altitude)*2.0/M_PI);
   vec3 lum = textureLod(skyLUT,vec2(u,v),0).rgb * scene.GSunIntensity * scene.exposure;
   outColor = vec4(lum, 1.0);
+#if defined(QA_STASH)
+  // The fullscreen triangle at z=1 passes LEqual only at clear depth.
+  outOpaque = outColor;
+  outDepth = 1.0;
+#endif
 #else
   // accounted in additive fog later
   vec3  maxFog = textureLod(fogLut, vec3(uv, textureSize(fogLut,0).z-1), 0).rgb;

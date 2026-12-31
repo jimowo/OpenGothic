@@ -1,4 +1,9 @@
 #include "mainwindow.h"
+#if defined(RGDS)
+#include "qa.h"
+#include "graphics/worldview.h"
+namespace Qa = Rgds::Qa;
+#endif
 #ifdef RGDS
 #include "rgds.h"
 #include "assistant.h"
@@ -142,7 +147,7 @@ MainWindow::MainWindow(Device& device)
   }
 
 MainWindow::~MainWindow() {
-#ifdef RGDS
+#if defined(RGDS_QA)
   if(presenter.joinable()) {
     {
     std::lock_guard lock(presentMutex);
@@ -155,6 +160,9 @@ MainWindow::~MainWindow() {
   GameMusic::inst().stopMusic();
   Gothic::inst().cancelLoading();
   device.waitIdle();
+#if defined(RGDS)
+  Qa::stopGpu();
+#endif
   takeWidget(&dialogs);
   takeWidget(&inventory);
   takeWidget(&chapter);
@@ -449,6 +457,9 @@ void MainWindow::onSettings() {
   if(zMaxFps>0)
     maxFpsInv = 1000u/uint64_t(zMaxFps); else
     maxFpsInv = 0;
+#if defined(RGDS_QA)
+  Log::i("QA maxFpsInv=", maxFpsInv, " zMaxFps=", zMaxFps);
+#endif
   }
 
 void MainWindow::mouseWheelEvent(MouseEvent &event) {
@@ -954,6 +965,12 @@ void MainWindow::onMarvinKey() {
 uint64_t MainWindow::tick() {
   auto time = Application::tickCount();
   auto dt   = time-lastTick;
+#if defined(RGDS_QA)
+  // Finalize may install a world and immediately tick it below. Its
+  // first step must be deterministic too, including after save/reload.
+  if(Qa::config().stepMs>0)
+    dt = Qa::config().stepMs;
+#endif
   // NOTE: limit to ~200 FPS in game logic to avoid math issues
   if(dt<5)
     return 0;
@@ -1254,6 +1271,20 @@ void MainWindow::onWorldLoaded() {
 
   renderer.onWorldChanged();
 
+#if defined(RGDS)
+  // Focus labels and dialogue use the same cached font. Build its atlas
+  // at the world transition, before the first visible target changes.
+  if(Gothic::inst().world()!=nullptr && Qa::enabled("font")) {
+#if defined(RGDS_QA)
+    const auto started = Qa::micros();
+#endif
+    Resources::font(Gothic::interfaceScale(this));
+#if defined(RGDS_QA)
+    Log::i("QA HUD font us=",Qa::micros()-started);
+#endif
+    }
+#endif
+
   if(auto pl = Gothic::inst().player())
     rootMenu.setPlayer(*pl);
 
@@ -1377,6 +1408,7 @@ void MainWindow::updateAssistant() {
   assistant->update(std::move(s));
   }
 
+#if defined(RGDS_QA)
 void MainWindow::presentFrames() {
   // Prefer the short scanout copy over the CPU workers when all cores are busy.
   setpriority(PRIO_PROCESS,0,-4);
@@ -1392,6 +1424,8 @@ void MainWindow::presentFrames() {
     presentWake.notify_one();
     }
   }
+
+#endif
 
 void MainWindow::presentFrame(bool overlap) {
   static std::ofstream trace;
@@ -1412,8 +1446,17 @@ void MainWindow::presentFrame(bool overlap) {
       std::this_thread::sleep_until(deadline);
       }
     }
+#if defined(RGDS_QA)
+  Qa::ready.present = Qa::micros();
+  RgdsApi::present(Qa::ready.display() ? pixels.data() : nullptr, frame.gameplay);
+#else
   RgdsApi::present(pixels.data(),frame.gameplay);
+#endif
   const auto now = Clock::now();
+#if defined(RGDS_QA)
+  Qa::ready.complete = Qa::micros(now);
+  Qa::complete(pixels.data());
+#endif
   if(profile && frame.gameplay) {
     const auto us = [](auto duration) {
       return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
@@ -1423,11 +1466,19 @@ void MainWindow::presentFrame(bool overlap) {
           << us(frame.submitted-frame.encoded) << ' ' << us(frame.waited-frame.submitted) << ' '
           << us(frame.copied-frame.waited) << ' ' << us(now-frame.copied) << '\n';
     }
+  if(frame.pace && Qa::config().fpsLimit) {
+    // Keep the phase across small wakeup delays, but do not chase missed frames after a stall.
+    const auto period = std::chrono::nanoseconds(1'000'000'000 / Qa::config().fpsLimit);
+    nextFrame         = (now - deadline < period ? deadline : now) + period;
+    return;
+    }
   nextFrame = now;
+#if defined(RGDS_QA)
   if(frame.pace && now-deadline<=std::chrono::milliseconds(1))
     nextFrame = deadline;
   if(frame.pace)
     nextFrame += std::chrono::nanoseconds(1000000000/30);
+#endif
   }
 #endif
 
@@ -1458,24 +1509,106 @@ void MainWindow::render(){
     const auto started = Clock::now();
     static const bool limit = std::getenv("RGDS_UNCAPPED")==nullptr;
 #endif
+#if defined(RGDS_QA)
+    Qa::begin(Qa::micros(started));
+    auto&      q      = Qa::current;
+    const auto before = Gothic::inst().checkLoading();
+    const bool frozen = Qa::frozen();
+    static const bool asyncDepth = Qa::enabled("async");
+    if(asyncDepth && !frozen && before==Gothic::LoadState::Idle && frameReady[cmdId] && fence[cmdId].wait(0)) {
+      if(auto view = Gothic::inst().worldView())
+        view->prefetchDepth(cmdId);
+      }
+    const auto dt = frozen ? uint64_t(0) : tick();
+    const auto sound  = Qa::micros();
+    if(!frozen)
+      Gothic::inst().tickGlobalSounds();
+    q.audio += Qa::micros()-sound;
+#else
+#if defined(RGDS)
+    Qa::current = {};
+    auto& game = Gothic::inst();
+    const auto before = game.checkLoading();
+    if(Qa::enabled("async") && before==Gothic::LoadState::Idle && frameReady[cmdId] && fence[cmdId].wait(0)) {
+      if(auto view = game.worldView())
+        view->prefetchDepth(cmdId);
+      }
+#endif
     const uint64_t dt = tick();
     Gothic::inst().tickGlobalSounds();
+#endif
 #ifdef RGDS
     const auto logicEnd = Clock::now();
 #endif
+#if defined(RGDS_QA)
+    q.logicEnd = Qa::micros(logicEnd);
+    if(!frozen)
+      updateAnimation(dt);
+    const auto animated = Qa::micros();
+    q.animation = animated-q.logicEnd;
+    if(!frozen)
+      tickCamera(dt);
+    const auto camera = Qa::micros();
+    q.camera = camera-animated;
+#else
     updateAnimation(dt);
     tickCamera(dt);
+#endif
 #ifdef RGDS
     updateAssistant();
     const auto animEnd = Clock::now();
 #endif
 
+#if defined(RGDS_QA)
+    q.animEnd = Qa::micros(animEnd);
+    q.assistant = q.animEnd-camera;
+    auto&      game = Gothic::inst();
+    const auto load = before==Gothic::LoadState::Idle ? game.checkLoading() : before;
+    const auto state = load==Gothic::LoadState::Saving ? Qa::State::Saving :
+                       load!=Gothic::LoadState::Idle ? Qa::State::Loading :
+                       video.isActive() ? Qa::State::Video :
+                       !game.isInGame() ? Qa::State::Menu :
+                       game.isPause() ? Qa::State::Paused : Qa::State::Play;
+    Qa::simulate(state, unsigned(dt));
+    if(state==Qa::State::Play) {
+      if(auto pl = game.player()) {
+        auto pos = pl->position();
+        q.x = int(pos.x);
+        q.y = int(pos.y);
+        q.z = int(pos.z);
+        q.yaw = int(pl->rotation()*100.f);
+        q.dialog = dialogs.isActive();
+        q.attack = pl->isAttackAnim();
+        q.weapon = int(pl->weaponState());
+        q.hp = pl->attribute(ATR_HITPOINTS);
+        static const bool audit = Qa::enabled("audit");
+        if(q.mode==Qa::Mode::Lod || audit) {
+          if(auto focus = game.world()->validateFocus(player.focus()); focus.npc!=nullptr) {
+            const auto point = focus.npc->position();
+            q.focus = {point.x, point.y, point.z};
+            q.hasFocus = true;
+            q.focusId = focus.npc->handle().id;
+            q.focusHp = focus.npc->attribute(ATR_HITPOINTS);
+            static Qa::Us previousFocus = -1;
+            if(q.focusId!=previousFocus) {
+              previousFocus = q.focusId;
+              Log::i("QA focus=",q.focusId," name=",focus.displayName()," at=",q.gameMs);
+              }
+            }
+          }
+        }
+      }
+    const auto reuse = Qa::micros();
+#endif
     auto& sync = fence[cmdId];
     if(!sync.wait(0)) {
       // GPU rendering is not done, pass to next frame
       std::this_thread::yield();
       return;
       }
+#if defined(RGDS_QA)
+    q.reuse = Qa::micros()-reuse;
+#endif
     Resources::resetRecycled(cmdId);
 
 #ifdef RGDS
@@ -1484,6 +1617,9 @@ void MainWindow::render(){
     auto& backbuf = swapchain.acquire();
 #endif
 
+#if defined(RGDS_QA)
+    const auto hud = Qa::micros();
+#endif
     if(video.isActive()) {
       video.paint(device,cmdId);
       uiLayer.clear();
@@ -1497,44 +1633,110 @@ void MainWindow::render(){
       PaintEvent p(numOverlay,atlas,this->w(),this->h());
       inventory.paintNumOverlay(p);
       }
+#if defined(RGDS_QA)
+    const auto painted = Qa::micros();
+    q.uiPaint = painted-hud;
+#endif
     uiMesh [cmdId].update(device,uiLayer);
     numMesh[cmdId].update(device,numOverlay);
 
     CommandBuffer& cmd = commands[cmdId];
+#if defined(RGDS_QA)
+    const auto record = Qa::micros();
+    q.uiMesh = record-painted;
+    if(q.mode!=Qa::Mode::Logic)
+#endif
     {
     auto enc = cmd.startEncoding(device);
+#if defined(RGDS)
+    Qa::armGpu(cmdId);
+    enc.setDebugMarker("QA0");
+#endif
+#if defined(RGDS_QA)
+    if(q.draw()) {
+#endif
     renderer.draw(backbuf,enc,cmdId,uiMesh[cmdId],numMesh[cmdId],inventory,video);
     if(Gothic::inst().isMarvinEnabled()) {
       renderer.drawDbgCounters(enc);
       }
 #ifdef RGDS
     enc.setFramebuffer({});
+#if defined(RGDS_QA)
+    enc.setDebugMarker("QA4");
+    if(q.readback())
+      enc.copy(output,0,readback[cmdId],0);
+    }
+    // Tempest writes the final timestamp after flushing resource barriers.
+    enc.setDebugMarker("QA5");
+#else
+    enc.setDebugMarker("QA4");
     enc.copy(output,0,readback[cmdId],0);
+#endif
 #endif
     }
 #ifdef RGDS
     const auto encoded = Clock::now();
 #endif
+#if defined(RGDS_QA)
+    q.encoded = Qa::micros(encoded);
+    q.record = q.encoded-record;
+    if(q.mode!=Qa::Mode::Logic)
+      sync = device.submit(cmd);
+#else
     sync = device.submit(cmd);
+#endif
 #ifdef RGDS
     const auto submitted = Clock::now();
     frameReady[cmdId] = true;
-    const auto previous = (cmdId+1u)%Resources::MaxFramesInFlight;
+#if defined(RGDS_QA)
+    q.submitted = Qa::micros(submitted);
+    Qa::submitted(cmdId);
+#else
+    Qa::current.gameplay = before==Gothic::LoadState::Idle && game.isInGame() && !video.isActive() &&
+                           game.checkLoading()==Gothic::LoadState::Idle && !game.isPause();
+    submittedFrames[cmdId] = Qa::current;
+#endif
+    // Select the fence age independently of the resource ring. Changing
+    // submission depth must not change the occlusion history or batching.
+    constexpr unsigned ring = Resources::MaxFramesInFlight;
+    const auto previous = (cmdId+ring+1u-Qa::config().slots)%ring;
     if(frameReady[previous]) {
-      const bool gameplay = Gothic::inst().isInGame() && !video.isActive() &&
-                            Gothic::inst().checkLoading()==Gothic::LoadState::Idle && !Gothic::inst().isPause();
-      const bool pace = limit && maxFpsInv==0 && gameplay;
+#if defined(RGDS_QA)
+      auto&      done     = Qa::previous(previous);
+      const bool gameplay = done.state==Qa::State::Play;
+#else
+      auto&      done     = submittedFrames[previous];
+      const bool gameplay = done.gameplay;
+#endif
+      // The 60 Hz display throttles submission on the previous page flip.
+      // A second deadline here would drift against the panel clock.
+      const bool pace = limit && maxFpsInv==0 && gameplay && !RgdsApi::pacedByDisplay();
+#if defined(RGDS_QA)
       // Wait for the last scanout copy before overwriting its CPU buffer.
       std::unique_lock lock(presentMutex);
       presentWake.wait(lock,[&]{ return !busy; });
+      done.waitStart = Qa::micros();
+      done.presenter = done.waitStart-q.submitted;
+#endif
       fence[previous].wait();
       const auto waited = Clock::now();
-      device.readBytes(readback[previous],pixels.data(),pixels.size()*sizeof(uint32_t));
+      if(done.needsPixels())
+        device.readBytes(readback[previous],pixels.data(),pixels.size()*sizeof(uint32_t));
       const auto copied = Clock::now();
+#if defined(RGDS_QA)
+      done.waited = Qa::micros(waited);
+      done.copied = Qa::micros(copied);
+#endif
+      Qa::readGpu(done, previous);
+      Qa::ready = done;
       pending = {gameplay, pace, started, logicEnd, animEnd, encoded, submitted, waited, copied};
+#if defined(RGDS_QA)
       // In light scenes the main thread can sleep until the display deadline.
       // Smooth the cost over several frames to avoid switching on every spike.
       cpuTime = pace ? (cpuTime*7+(submitted-started))/8 : Clock::duration{};
+      // Keep PRIME buffer selection and page flips on one thread when paced.
+      if(Qa::config().fpsLimit)
+        cpuTime = Clock::duration{};
       if(cpuTime<std::chrono::milliseconds(21)) {
         lock.unlock();
         presentFrame(false);
@@ -1549,6 +1751,9 @@ void MainWindow::render(){
         // Poll input early so the next simulation can overlap scanout.
         std::this_thread::sleep_until(deadline-std::chrono::milliseconds(6));
         }
+#else
+      presentFrame(false);
+#endif
       }
 #else
     device.present(swapchain);

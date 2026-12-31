@@ -32,6 +32,10 @@ class InstanceStorage {
 
         const size_t   size() const { return rgn.asize; }
         void           set(const Tempest::Matrix4x4* anim);
+#if defined(RGDS)
+        void           checkPose(const Tempest::Matrix4x4* anim) const;
+        void           setObject(const void* data);
+#endif
         void           set(const Tempest::Matrix4x4& obj, size_t offset);
         void           set(const void* data, size_t offset, size_t size);
 
@@ -54,6 +58,16 @@ class InstanceStorage {
     auto ssbo () const -> const Tempest::StorageBuffer&;
     bool commit(Tempest::Encoder<Tempest::CommandBuffer>& cmd, uint8_t fId);
     void join();
+#if defined(RGDS)
+    void bindPose(uint32_t object, uint32_t pose);
+    void showPose(uint32_t object);
+    void showObject(uint32_t object) {
+      if(skins[object].pending) {
+        durty[object/32] |= 1u<<(object%32);
+        skins[object].pending = 0;
+        }
+      }
+#endif
 
   private:
     void free(const Range& r);
@@ -68,6 +82,13 @@ class InstanceStorage {
     std::vector<Range>      rgn;
     std::vector<uint32_t>   durty;
     size_t                  blockCnt = 0;
+#if defined(RGDS)
+    struct Skin {
+      uint32_t pose = 0;
+      uint32_t pending = 0;
+      };
+    std::vector<Skin> skins;
+#endif
 
     Tempest::StorageBuffer  patchGpu[Resources::MaxFramesInFlight];
     std::vector<uint8_t>    patchCpu;

@@ -1,5 +1,5 @@
 diff --git a/Engine/CMakeLists.txt b/Engine/CMakeLists.txt
-index df46402..695c84b 100644
+index df46402..73ee884 100644
 --- a/Engine/CMakeLists.txt
 +++ b/Engine/CMakeLists.txt
 @@ -143,6 +143,10 @@ if(TEMPEST_BUILD_AUDIO)
@@ -22,7 +22,7 @@ index df46402..695c84b 100644
    else()
      target_link_libraries(${PROJECT_NAME} PRIVATE vulkan)
    endif()
-@@ -365,7 +371,13 @@ elseif(ANDROID)
+@@ -365,7 +371,19 @@ elseif(ANDROID)
    target_link_libraries(${PROJECT_NAME} PRIVATE native_app_glue android dl log)
    target_link_options(${PROJECT_NAME} INTERFACE "-Wl,-u,main" "-Wl,--export-dynamic-symbol=main")
  elseif(UNIX)
@@ -31,17 +31,137 @@ index df46402..695c84b 100644
 +    set_source_files_properties(system/api/x11api.cpp gapi/vulkan/vswapchain.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
 +    target_sources(Tempest PRIVATE "${CMAKE_SOURCE_DIR}/rgds/port/rgds.cpp" "${CMAKE_SOURCE_DIR}/rgds/port/assistant.cpp")
 +    target_compile_definitions(Tempest PUBLIC RGDS)
++    target_sources(Tempest PRIVATE "${CMAKE_SOURCE_DIR}/rgds/port/qa_vulkan.cpp"
++                                   "${CMAKE_SOURCE_DIR}/rgds/port/qa_prime.cpp")
++    if(RGDS_QA)
++      target_sources(Tempest PRIVATE "${CMAKE_SOURCE_DIR}/rgds/port/qa.cpp"
++                                     "${CMAKE_SOURCE_DIR}/rgds/port/qa_sensors.cpp")
++    endif()
 +  else()
 +    target_link_libraries(${PROJECT_NAME} PRIVATE X11 Xcursor)
 +  endif()
  endif()
  
  install(
+diff --git a/Engine/gapi/shader.cpp b/Engine/gapi/shader.cpp
+index a8a935b..7bbf05b 100644
+--- a/Engine/gapi/shader.cpp
++++ b/Engine/gapi/shader.cpp
+@@ -20,6 +20,18 @@ void Shader::fetchBindings(const uint32_t* source, const size_t size){
+
+   libspirv::Bytecode code(source, size);
+   stage = ShaderReflection::getExecutionModel(code);
++#if defined(RGDS)
++  if(stage==ShaderReflection::Stage::Fragment) {
++    const auto res = compiler.get_shader_resources();
++    if(res.stage_outputs.size()==1) {
++      const auto& out = res.stage_outputs.front();
++      const auto& t   = compiler.get_type(out.type_id);
++      color0Only = compiler.has_decoration(out.id,spv::DecorationLocation) &&
++                   compiler.get_decoration(out.id,spv::DecorationLocation)==0 &&
++                   t.array.empty() && t.columns==1 && t.width<=32 && t.member_types.empty();
++      }
++    }
++#endif
+
+   for(auto& i:code) {
+     if(i.op()==spv::OpExecutionMode) {
+diff --git a/Engine/gapi/shader.h b/Engine/gapi/shader.h
+index 958592d..1f993af 100644
+--- a/Engine/gapi/shader.h
++++ b/Engine/gapi/shader.h
+@@ -38,6 +38,9 @@ class Shader : public AbstractGraphicsApi::Shader {
+     Vert                    vert;
+     Comp                    comp;
+     Dbg                     dbg;
++#if defined(RGDS)
++    bool                    color0Only = false;
++#endif
+   };
+
+ }
 diff --git a/Engine/gapi/vulkan/vallocator.cpp b/Engine/gapi/vulkan/vallocator.cpp
-index 38287c2..daa7dc4 100644
+index 38287c2..ab4a375 100644
 --- a/Engine/gapi/vulkan/vallocator.cpp
 +++ b/Engine/gapi/vulkan/vallocator.cpp
-@@ -184,15 +184,27 @@ VBuffer VAllocator::alloc(const void *mem, size_t size, MemUsage usage, BufferHe
+@@ -1,6 +1,11 @@
+ #if defined(TEMPEST_BUILD_VULKAN)
+
+ #include "vallocator.h"
++#if defined(RGDS)
++#include "depthtiles.h"
++#include "qa.h"
++#include <atomic>
++#endif
+
+ #include "vdevice.h"
+ #include "vbuffer.h"
+@@ -21,6 +26,13 @@ static NonUniqResId nextId(){
+   return NonUniqResId(b);
+   }
+
++#if defined(RGDS)
++uint64_t VAllocator::nextResource() {
++  static std::atomic<uint64_t> next{1};
++  return next.fetch_add(1, std::memory_order_relaxed);
++  }
++#endif
++
+ VAllocator::VAllocator() {
+   }
+
+@@ -37,8 +49,12 @@ VDevice* VAllocator::device() {
+   }
+
+ VAllocator::Provider::~Provider() {
+-  if(lastFree!=VK_NULL_HANDLE)
++  if(lastFree!=VK_NULL_HANDLE) {
+     vkFreeMemory(device->device.impl,lastFree,nullptr);
++#if defined(RGDS_QA)
++    Rgds::Qa::deviceMemory.bytes -= Rgds::Qa::Us(lastSize);
++#endif
++    }
+   }
+
+ VAllocator::Provider::DeviceMemory VAllocator::Provider::alloc(size_t size, uint32_t typeId) {
+@@ -49,6 +65,9 @@ VAllocator::Provider::DeviceMemory VAllocator::Provider::alloc(size_t size, uint
+       return memory;
+       }
+     vkFreeMemory(device->device.impl,lastFree,nullptr);
++#if defined(RGDS_QA)
++    Rgds::Qa::deviceMemory.bytes -= Rgds::Qa::Us(lastSize);
++#endif
+     lastFree=VK_NULL_HANDLE;
+     }
+   VkDeviceMemory memory=VK_NULL_HANDLE;
+@@ -68,14 +87,25 @@ VAllocator::Provider::DeviceMemory VAllocator::Provider::alloc(size_t size, uint
+     }
+
+   auto code = vkAllocateMemory(device->device.impl,&memoryAllocateInfo,nullptr,&memory);
++#if defined(RGDS_QA)
++  ++Rgds::Qa::deviceMemory.calls;
++  if(code==VK_SUCCESS)
++    Rgds::Qa::deviceMemory.bytes += Rgds::Qa::Us(size);
++  else
++    ++Rgds::Qa::deviceMemory.failed;
++#endif
+   if(code!=VK_SUCCESS)
+     return VK_NULL_HANDLE;
+   return memory;
+   }
+
+ void VAllocator::Provider::free(VAllocator::Provider::DeviceMemory m, size_t size, uint32_t typeId) {
+-  if(lastFree!=VK_NULL_HANDLE)
++  if(lastFree!=VK_NULL_HANDLE) {
+     vkFreeMemory(device->device.impl,lastFree,nullptr);
++#if defined(RGDS_QA)
++    Rgds::Qa::deviceMemory.bytes -= Rgds::Qa::Us(lastSize);
++#endif
++    }
+
+   lastFree = m;
+   lastSize = size;
+@@ -184,15 +214,27 @@ VBuffer VAllocator::alloc(const void *mem, size_t size, MemUsage usage, BufferHe
      }
    else if(bufHeap==BufferHeap::Upload && (usage & MemUsage::StorageBuffer)==MemUsage::StorageBuffer) {
      propsCnt = 2;
@@ -70,11 +190,287 @@ index 38287c2..daa7dc4 100644
    else
      propsCnt = 0;
  
+@@ -256,6 +298,18 @@ VTexture VAllocator::alloc(const Pixmap& pm, uint32_t mip, VkFormat format) {
+   ret.mipCnt       = mip;
+   ret.isFilterable = (provider.device->props.hasFilteredFormat(pm.format()));
+   ret.createViews(dev);
++#if defined(RGDS_QA)
++  // Count the memory requirements of live sampled images made from pixmaps.
++  // Render targets and staging buffers are accounted for separately by RSS.
++  static const bool caps = Rgds::Qa::enabled("caps");
++  if(caps) {
++    ret.assetBytes = int64_t(memRq.size);
++    ++Rgds::Qa::textures.live;
++    Rgds::Qa::textures.bytes += ret.assetBytes;
++    if(mip>1)
++      Rgds::Qa::textures.mipBytes += ret.assetBytes;
++    }
++#endif
+   return ret;
+   }
+
+@@ -329,6 +383,15 @@ void VAllocator::free(VAllocator::Allocation &page) {
+   }
+
+ void VAllocator::free(VTexture &buf) {
++#if defined(RGDS_QA)
++  if(buf.assetBytes>0) {
++    --Rgds::Qa::textures.live;
++    Rgds::Qa::textures.bytes -= buf.assetBytes;
++    if(buf.mipCnt>1)
++      Rgds::Qa::textures.mipBytes -= buf.assetBytes;
++    buf.assetBytes = 0;
++    }
++#endif
+   if(buf.imgView!=VK_NULL_HANDLE) {
+     buf.destroyViews(dev);
+     vkDestroyImage  (dev,buf.impl,nullptr);
+@@ -496,7 +559,10 @@ bool VAllocator::read(VBuffer &src, void *mem, size_t offset, size_t size) {
+   vkInvalidateMappedMemoryRanges(dev,1,&rgn);
+
+   data = reinterpret_cast<uint8_t*>(data)+shift;
+-  std::memcpy(mem,data,size);
++#if defined(RGDS)
++  if(!Rgds::Qa::DepthCopy::copy(mem,data,size))
++#endif
++    std::memcpy(mem,data,size);
+
+   vkUnmapMemory(dev,page.page->memory);
+   return true;
+diff --git a/Engine/gapi/vulkan/vallocator.h b/Engine/gapi/vulkan/vallocator.h
+index 316b543..3917b32 100644
+--- a/Engine/gapi/vulkan/vallocator.h
++++ b/Engine/gapi/vulkan/vallocator.h
+@@ -36,6 +36,9 @@ class VAllocator {
+       };
+
+   public:
++#if defined(RGDS)
++    static uint64_t nextResource();
++#endif
+     VAllocator();
+     ~VAllocator();
+
+diff --git a/Engine/gapi/vulkan/vbuffer.cpp b/Engine/gapi/vulkan/vbuffer.cpp
+index f66cd55..9cd6d1a 100644
+--- a/Engine/gapi/vulkan/vbuffer.cpp
++++ b/Engine/gapi/vulkan/vbuffer.cpp
+@@ -23,6 +23,9 @@ VBuffer::~VBuffer() {
+   }
+
+ VBuffer& VBuffer::operator=(VBuffer&& other) {
++#if defined(RGDS)
++  std::swap(serial, other.serial);
++#endif
+   std::swap(impl,      other.impl);
+   std::swap(nonUniqId, other.nonUniqId);
+   std::swap(alloc,     other.alloc);
+diff --git a/Engine/gapi/vulkan/vbuffer.h b/Engine/gapi/vulkan/vbuffer.h
+index 9c60b9c..e195ae0 100644
+--- a/Engine/gapi/vulkan/vbuffer.h
++++ b/Engine/gapi/vulkan/vbuffer.h
+@@ -10,6 +10,9 @@ namespace Detail {
+
+ class VBuffer : public AbstractGraphicsApi::Buffer {
+   public:
++#if defined(RGDS)
++    uint64_t serial = VAllocator::nextResource();
++#endif
+     VBuffer()=default;
+     VBuffer(VBuffer &&other);
+     ~VBuffer();
 diff --git a/Engine/gapi/vulkan/vcommandbuffer.cpp b/Engine/gapi/vulkan/vcommandbuffer.cpp
-index 50147b5..695ba7e 100644
+index 50147b5..65a068b 100644
 --- a/Engine/gapi/vulkan/vcommandbuffer.cpp
 +++ b/Engine/gapi/vulkan/vcommandbuffer.cpp
-@@ -435,6 +435,8 @@ void VCommandBuffer::handleSync(const ShaderReflection::LayoutDesc& lay, const S
+@@ -1,6 +1,9 @@
+ #if defined(TEMPEST_BUILD_VULKAN)
+
+ #include "vcommandbuffer.h"
++#if defined(RGDS)
++#include "qa_vulkan.h"
++#endif
+
+ #include <Tempest/Attachment>
+
+@@ -203,6 +206,10 @@ void VCommandBuffer::reset() {
+   }
+
+ void VCommandBuffer::begin(SyncHint hint) {
++#if defined(RGDS)
++  nextSections = numSections = 0;
++  sectionsUsed = false;
++#endif
+   state  = Idle;
+   curVbo = VK_NULL_HANDLE;
+   pushData.size  = 0;
+@@ -235,6 +242,12 @@ void VCommandBuffer::end() {
+     }
+   swapchainSync.reserve(swapchainSync.size());
+   resState.finalize(*this);
++#if defined(RGDS_QA)
++  if(qaEnd) {
++    Rgds::Qa::markGpu(device.device.impl, device.physicalDevice, device.graphicsQueue->family, impl, "QA5");
++    qaEnd = false;
++    }
++#endif
+   state = NoRecording;
+
+   pushChunk();
+@@ -274,6 +287,14 @@ void VCommandBuffer::beginRendering(const FrameBufferDesc& fbo, size_t fboSize,
+     VkRenderingInfoKHR info = {};
+     info.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO_KHR;
+     info.flags                = 0;
++#if defined(RGDS)
++    numSections = nextSections;
++    nextSections = 0;
++    if(numSections!=0) {
++      sectionsUsed = true;
++      info.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT_KHR;
++      }
++#endif
+     info.renderArea.offset    = {0, 0};
+     info.renderArea.extent    = {width,height};
+     info.layerCount           = 1;
+@@ -337,13 +358,137 @@ void VCommandBuffer::beginRendering(const FrameBufferDesc& fbo, size_t fboSize,
+   }
+   state = RenderPass;
+
++#if defined(RGDS)
++  if(numSections) {
++    // Three sections mean two reusable G-buffer lists and a separate,
++    // always recorded particle list. The primary slot fence has signalled.
++    replayed = false;
++    const Rect area(0,0,int32_t(width),int32_t(height));
++    if(numSections!=3 || sectionRect.w!=area.w || sectionRect.h!=area.h)
++      sectionKey.clear();
++    sectionRect = area;
++    for(size_t i=0; i<numSections; ++i) {
++      if(!sections[i])
++        sections[i] = std::make_unique<VCommandBuffer>(device);
++      if(numSections!=3 || i==2)
++        sections[i]->beginSection(*this,area);
++      }
++    return;
++    }
++#endif
++
+   // setup dynamic state
+   // https://www.khronos.org/registry/vulkan/specs/1.1-extensions/html/vkspec.html#pipelines-dynamic-state
+   setViewport(Rect(0,0,int32_t(width),int32_t(height)));
+   setScissor (Rect(0,0,int32_t(width),int32_t(height)));
+   }
+
++#if defined(RGDS)
++void VCommandBuffer::requestSections(size_t count) {
++  // Each parent is tied to a frame fence. Do not recycle secondaries
++  // referenced by another view or an earlier pass of the same submission.
++  if(!sectionsUsed && !device.props.hasDescriptorHeap && count<=sections.size())
++    nextSections = count;
++  }
++
++bool VCommandBuffer::retainSections(const std::vector<uint64_t>& key) {
++  // Compare all identifiers and draw arguments, without hashing. Resources
++  // referenced by a reused list have the same device-unique serial numbers.
++  const auto& previous = *sections[0];
++  const auto& dyn = previous.passDyn;
++  if(!key.empty() && sectionKey==key && previous.passRp==passRp &&
++     dyn.viewMask==passDyn.viewMask && dyn.depthAttachmentFormat==passDyn.depthAttachmentFormat &&
++     dyn.stencilAttachmentFormat==passDyn.stencilAttachmentFormat &&
++     dyn.colorAttachmentCount==passDyn.colorAttachmentCount &&
++     std::equal(dyn.colorFrm,dyn.colorFrm+dyn.colorAttachmentCount,passDyn.colorFrm)) {
++    replayed = true;
++    return true;
++    }
++  sectionKey = key;
++  for(size_t i=0; i<2; ++i)
++    sections[i]->beginSection(*this,sectionRect);
++  return false;
++  }
++
++void VCommandBuffer::beginSection(const VCommandBuffer& parent, const Rect& size) {
++  passRp = parent.passRp;
++  passDyn = parent.passDyn;
++  passDyn.pColorAttachmentFormats = passDyn.colorFrm;
++  bindings = Bindings();
++  pushData = Push();
++  curVbo = VK_NULL_HANDLE;
++  curDrawPipeline = nullptr;
++  pipelineLayout = VK_NULL_HANDLE;
++  state = RenderPass;
++  if(impl) {
++    vkAssert(vkResetCommandPool(device.device.impl,pool.impl,0));
++    pushDescriptors.reset();
++    } else {
++    VkCommandBufferAllocateInfo alloc = {};
++    alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++    alloc.commandPool = pool.impl;
++    alloc.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
++    alloc.commandBufferCount = 1;
++    vkAssert(vkAllocateCommandBuffers(device.device.impl,&alloc,&impl));
++    }
++  VkCommandBufferInheritanceInfo inherit = {};
++  inherit.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
++  VkCommandBufferInheritanceRenderingInfoKHR rendering = {};
++  if(device.props.hasDynRendering) {
++    rendering.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO_KHR;
++    rendering.viewMask = passDyn.viewMask;
++    rendering.colorAttachmentCount = passDyn.colorAttachmentCount;
++    rendering.pColorAttachmentFormats = passDyn.colorFrm;
++    rendering.depthAttachmentFormat = passDyn.depthAttachmentFormat;
++    rendering.stencilAttachmentFormat = passDyn.stencilAttachmentFormat;
++    rendering.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++    inherit.pNext = &rendering;
++    } else {
++    inherit.renderPass = passRp->pass;
++    }
++  VkCommandBufferBeginInfo begin = {};
++  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++  begin.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
++  if(parent.numSections!=3)
++    begin.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++  begin.pInheritanceInfo = &inherit;
++  vkAssert(vkBeginCommandBuffer(impl,&begin));
++  setViewport(size);
++  setScissor(size);
++  }
++
++void VCommandBuffer::executeSections() {
++  VkCommandBuffer buffers[4] = {};
++  for(size_t i=0; i<numSections; ++i) {
++    auto& sub = *sections[i];
++    if(!replayed || i>=2) {
++      if(sub.isDbgRegion) {
++        device.vkCmdDebugMarkerEnd(sub.impl);
++        sub.isDbgRegion = false;
++        }
++      vkAssert(vkEndCommandBuffer(sub.impl));
++      sub.state = NoRecording;
++      }
++    buffers[i] = sub.impl;
++    bindings.read  |= sub.bindings.read;
++    bindings.write |= sub.bindings.write;
++    bindings.host  |= sub.bindings.host;
++    }
++  vkCmdExecuteCommands(impl,uint32_t(numSections),buffers);
++  numSections = 0;
++  // Vulkan invalidates graphics state across secondary executions.
++  curVbo = VK_NULL_HANDLE;
++  pipelineLayout = VK_NULL_HANDLE;
++  bindings.durty = true;
++  pushData.durty = true;
++  }
++#endif
++
+ void VCommandBuffer::endRendering() {
++#if defined(RGDS)
++  if(numSections)
++    executeSections();
++#endif
+   vkCmdEndRenderingKHR(impl);
+   resState.onUavUsage(bindings.read, bindings.write, PipelineStage::S_Graphics);
+   resState.flush(*this);
+@@ -435,6 +580,8 @@ void VCommandBuffer::handleSync(const ShaderReflection::LayoutDesc& lay, const S
      }
  
    for(size_t i=0; i<MaxBindings; ++i) {
@@ -83,7 +479,7 @@ index 50147b5..695ba7e 100644
      NonUniqResId nonUniqId = NonUniqResId::I_None;
      auto         data      = bindings.data[i];
      if(data==nullptr)
-@@ -543,7 +545,8 @@ void VCommandBuffer::implSetUniforms(const PipelineStage st) {
+@@ -543,7 +690,8 @@ void VCommandBuffer::implSetUniforms(const PipelineStage st) {
                              pLay, 0, 1,
                              &dset.set, 0, nullptr);
      } else {
@@ -93,11 +489,110 @@ index 50147b5..695ba7e 100644
      vkCmdBindDescriptorSets(impl, bindPoint,
                              pLay, 0, 1,
                              &dset, 0, nullptr);
+@@ -733,6 +881,21 @@ void VCommandBuffer::setScissor(const Rect& r) {
+   }
+
+ void VCommandBuffer::setDebugMarker(std::string_view tag) {
++#if defined(RGDS)
++  if(tag=="QA4")
++    qaOutput = true;
++#if defined(RGDS_QA)
++  if(tag=="QA5") {
++    qaOutput = false;
++    qaEnd = true;
++    return;
++    }
++#endif
++  if(tag.starts_with("QA")) {
++    Rgds::Qa::markGpu(device.device.impl, device.physicalDevice, device.graphicsQueue->family, impl, tag);
++    return;
++    }
++#endif
+   if(isDbgRegion) {
+     device.vkCmdDebugMarkerEnd(impl);
+     isDbgRegion = false;
+@@ -879,7 +1042,12 @@ void VCommandBuffer::copy(AbstractGraphicsApi::Buffer& dstBuf, size_t offset,
+   resState.flush(*this);
+
+   const VkImageLayout layout = src.isStorageImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-  vkCmdCopyImageToBuffer(impl, src.impl, layout, dst.impl, 1, &region);
++#if defined(RGDS)
++  const bool scanned = qaOutput && Rgds::Qa::copyToPanel(device.device.impl, device.graphicsQueue->family, impl, src.impl, src.format, layout, region);
++  qaOutput = false;
++  if(!scanned)
++#endif
++    vkCmdCopyImageToBuffer(impl, src.impl, layout, dst.impl, 1, &region);
+
+   if(!src.isStorageImage)
+     resState.setLayout(src, ResourceLayout::Default, mip);
+@@ -1154,6 +1322,12 @@ void VCommandBuffer::vkCmdBeginRenderingKHR(VkCommandBuffer impl, const VkRender
+   rinfo.clearValueCount   = info->colorAttachmentCount + (info->pDepthAttachment!=nullptr ? 1 : 0);
+   rinfo.pClearValues      = clr;
+
++#if defined(RGDS)
++  if(numSections) {
++    vkCmdBeginRenderPass(impl,&rinfo,VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
++    return;
++    }
++#endif
+   vkCmdBeginRenderPass(impl, &rinfo, VK_SUBPASS_CONTENTS_INLINE);
+   }
+
+diff --git a/Engine/gapi/vulkan/vcommandbuffer.h b/Engine/gapi/vulkan/vcommandbuffer.h
+index 00d6bfd..e10fa5b 100644
+--- a/Engine/gapi/vulkan/vcommandbuffer.h
++++ b/Engine/gapi/vulkan/vcommandbuffer.h
+@@ -36,6 +36,12 @@ class VCommandBuffer:public AbstractGraphicsApi::CommandBuffer {
+     VCommandBuffer()=delete;
+     VCommandBuffer(VDevice &device, VkCommandPoolCreateFlags flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+     ~VCommandBuffer();
++#if defined(RGDS)
++    void            requestSections(size_t count);
++    bool            retainSections(const std::vector<uint64_t>& key);
++    size_t          sectionCount() const { return numSections; }
++    VCommandBuffer& section(size_t index) const { return *sections.at(index); }
++#endif
+
+     void reset() override;
+
+@@ -157,6 +163,21 @@ class VCommandBuffer:public AbstractGraphicsApi::CommandBuffer {
+     VkPipelineLayout                        pipelineLayout  = VK_NULL_HANDLE;
+
+     bool                                    isDbgRegion = false;
++#if defined(RGDS)
++#if defined(RGDS_QA)
++    bool                                    qaEnd = false;
++#endif
++    bool                                    qaOutput = false;
++    std::array<std::unique_ptr<VCommandBuffer>,4> sections;
++    size_t                                  nextSections = 0;
++    size_t                                  numSections = 0;
++    bool                                    sectionsUsed = false;
++    bool                                    replayed = false;
++    Rect                                    sectionRect;
++    std::vector<uint64_t>                   sectionKey;
++    void                                    beginSection(const VCommandBuffer& parent, const Rect& size);
++    void                                    executeSections();
++#endif
+   };
+
+ }}
 diff --git a/Engine/gapi/vulkan/vdevice.cpp b/Engine/gapi/vulkan/vdevice.cpp
-index b82569c..b4ec375 100644
+index b82569c..a818ac5 100644
 --- a/Engine/gapi/vulkan/vdevice.cpp
 +++ b/Engine/gapi/vulkan/vdevice.cpp
-@@ -11,6 +11,12 @@
+@@ -1,6 +1,10 @@
+ #if defined(TEMPEST_BUILD_VULKAN)
+
+ #include "vdevice.h"
++#if defined(RGDS)
++#include "qa_vulkan.h"
++#include "qa.h"
++#endif
+
+ #include "vcommandbuffer.h"
+ #include "vdescriptorallocator.h"
+@@ -11,6 +15,12 @@
  #include <Tempest/Log>
  #include <cstring>
  #include <array>
@@ -110,7 +605,7 @@ index b82569c..b4ec375 100644
  
  using namespace Tempest;
  using namespace Tempest::Detail;
-@@ -46,7 +52,9 @@ static bool extensionSupport(const std::vector<VkExtensionProperties>& list, con
+@@ -46,7 +56,9 @@ static bool extensionSupport(const std::vector<VkExtensionProperties>& list, con
  
  
  const std::initializer_list<const char*> VDevice::requiredExtensions = {
@@ -120,7 +615,7 @@ index b82569c..b4ec375 100644
    };
  
  VDevice::autoDevice::~autoDevice() {
-@@ -80,6 +88,54 @@ VkResult VDevice::Queue::present(VkPresentInfoKHR& presentInfo) {
+@@ -80,6 +92,54 @@ VkResult VDevice::Queue::present(VkPresentInfoKHR& presentInfo) {
    }
  
  
@@ -175,7 +670,7 @@ index b82569c..b4ec375 100644
  VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalDevice pdev)
    :instance(instance), hasDeviceFeatures2(hasDeviceFeatures2),
      fboMap(*this), setLayouts(*this), psoLayouts(*this), descPool(*this) {
-@@ -90,6 +146,18 @@ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalD
+@@ -90,6 +150,18 @@ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalD
    vkGetPhysicalDeviceMemoryProperties(pdev, &memoryProperties);
  
    physicalDevice = pdev;
@@ -194,7 +689,7 @@ index b82569c..b4ec375 100644
    allocator.setDevice(*this);
    descPool.setupLimits();
    if(props.hasDescriptorHeap)
-@@ -100,6 +168,13 @@ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalD
+@@ -100,6 +172,13 @@ VDevice::VDevice(VkInstance instance, const bool hasDeviceFeatures2, VkPhysicalD
  
  VDevice::~VDevice() {
    vkDeviceWaitIdle(device.impl);
@@ -208,8 +703,24 @@ index b82569c..b4ec375 100644
    data.reset();
  
    for(auto& i:timeline.timepoint) {
-@@ -196,6 +271,12 @@ void VDevice::createLogicalDevice(VkPhysicalDevice pdev) {
+@@ -138,6 +217,9 @@ void VDevice::createLogicalDevice(VkPhysicalDevice pdev) {
+     }
+
+   std::vector<const char*> rqExt = requiredExtensions;
++#if defined(RGDS)
++  Rgds::Qa::primeExtensions(instance,pdev,rqExt);
++#endif
+   if(props.hasMemRq2) {
+     rqExt.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+     }
+@@ -194,8 +276,18 @@ void VDevice::createLogicalDevice(VkPhysicalDevice pdev) {
+   vkGetPhysicalDeviceFeatures(pdev,&supportedFeatures);
+
    VkPhysicalDeviceFeatures deviceFeatures = {};
++#if defined(RGDS)
++  deviceFeatures.independentBlend     = supportedFeatures.independentBlend;
++  Rgds::Qa::independentBlend          = supportedFeatures.independentBlend!=0;
++#endif
    deviceFeatures.samplerAnisotropy    = supportedFeatures.samplerAnisotropy;
    deviceFeatures.textureCompressionBC = supportedFeatures.textureCompressionBC;
 +#ifdef RGDS
@@ -221,8 +732,14 @@ index b82569c..b4ec375 100644
    deviceFeatures.tessellationShader   = supportedFeatures.tessellationShader;
    deviceFeatures.geometryShader       = supportedFeatures.geometryShader;
    deviceFeatures.fillModeNonSolid     = supportedFeatures.fillModeNonSolid;
-@@ -466,6 +547,12 @@ void VDevice::deviceProps(VkInstance instance, const bool hasDeviceFeatures2, Vk
+@@ -464,8 +556,18 @@ void VDevice::deviceProps(VkInstance instance, const bool hasDeviceFeatures2, Vk
+   vkGetPhysicalDeviceFeatures(physicalDevice, &supportedFeatures);
+
    VkPhysicalDeviceFeatures deviceFeatures = {};
++#if defined(RGDS)
++  deviceFeatures.independentBlend     = supportedFeatures.independentBlend;
++  Rgds::Qa::independentBlend          = supportedFeatures.independentBlend!=0;
++#endif
    deviceFeatures.samplerAnisotropy    = supportedFeatures.samplerAnisotropy;
    deviceFeatures.textureCompressionBC = supportedFeatures.textureCompressionBC;
 +#ifdef RGDS
@@ -234,7 +751,7 @@ index b82569c..b4ec375 100644
    deviceFeatures.tessellationShader   = supportedFeatures.tessellationShader;
    deviceFeatures.geometryShader       = supportedFeatures.geometryShader;
    deviceFeatures.fillModeNonSolid     = supportedFeatures.fillModeNonSolid;
-@@ -825,7 +912,11 @@ void VDevice::deviceQueueProps(VkPhysicalDevice device, VkProps& props) {
+@@ -825,7 +927,11 @@ void VDevice::deviceQueueProps(VkPhysicalDevice device, VkProps& props) {
      static const VkQueueFlags rqFlag = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
  
      const bool graphicsSupport = ((queueFamily.queueFlags & rqFlag)==rqFlag);
@@ -247,7 +764,7 @@ index b82569c..b4ec375 100644
  
      if(graphicsSupport)
        graphics = i;
-@@ -1125,12 +1216,14 @@ std::shared_ptr<VFence> VDevice::submit(VCommandBuffer& cmd) {
+@@ -1125,12 +1231,14 @@ std::shared_ptr<VFence> VDevice::submit(VCommandBuffer& cmd) {
  
    SmallArray<VkSemaphore, 32> wait(cmd.swapchainSync.size());
    size_t                      waitCnt = 0;
@@ -275,10 +792,20 @@ index c19584d..03f5b77 100644
      Queue                   queues[3];
      Queue*                  graphicsQueue = nullptr;
 diff --git a/Engine/gapi/vulkan/vpipeline.cpp b/Engine/gapi/vulkan/vpipeline.cpp
-index a9532d8..0ea22a9 100644
+index a9532d8..06c4ce0 100644
 --- a/Engine/gapi/vulkan/vpipeline.cpp
 +++ b/Engine/gapi/vulkan/vpipeline.cpp
-@@ -71,7 +71,8 @@ VPipeline::VPipeline(VDevice& device, Topology tp, const RenderState& st, const
+@@ -1,6 +1,9 @@
+ #if defined(TEMPEST_BUILD_VULKAN)
+
+ #include "vpipeline.h"
++#if defined(RGDS)
++#include "qa.h"
++#endif
+
+ #include "vdevice.h"
+ #include "vshader.h"
+@@ -71,7 +74,8 @@ VPipeline::VPipeline(VDevice& device, Topology tp, const RenderState& st, const
        wgSize = mesh->comp.wgSize;
        }
  
@@ -288,7 +815,35 @@ index a9532d8..0ea22a9 100644
      }
    catch(...) {
      cleanup();
-@@ -322,7 +323,7 @@ VkPipeline VPipeline::initGraphicsPipeline(VDevice& device,
+@@ -232,6 +236,14 @@ VkPipeline VPipeline::initGraphicsPipeline(VDevice& device,
+   uint32_t                            blendAttCount = 0;
+   {
+   const size_t size = dynLay->colorAttachmentCount;
++#if defined(RGDS)
++  // A single-output pipeline in the water pass must preserve every other
++  // attachment. Integer normals cannot participate in alpha blending.
++  const auto* fs = findShader(ShaderReflection::Stage::Fragment);
++  const bool overlay = Rgds::Qa::independentBlend && size>1 && fs && fs->color0Only &&
++                       dynLay->pColorAttachmentFormats[0]==VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
++                       dynLay->pColorAttachmentFormats[size-1]==VK_FORMAT_R32_UINT;
++#endif
+   for(size_t i=0; i<size; ++i) {
+     const VkFormat frm = dynLay->pColorAttachmentFormats[i];
+     if(nativeIsDepthFormat(frm))
+@@ -245,6 +257,12 @@ VkPipeline VPipeline::initGraphicsPipeline(VDevice& device,
+     a.dstAlphaBlendFactor = a.dstColorBlendFactor;
+     a.srcAlphaBlendFactor = a.srcColorBlendFactor;
+     a.alphaBlendOp        = a.colorBlendOp;
++#if defined(RGDS)
++    if(overlay && i!=0) {
++      a.colorWriteMask = 0;
++      a.blendEnable = VK_FALSE;
++      }
++#endif
+     ++blendAttCount;
+     }
+   }
+@@ -322,7 +340,7 @@ VkPipeline VPipeline::initGraphicsPipeline(VDevice& device,
      }
  
    VkPipeline graphicsPipeline = VK_NULL_HANDLE;
@@ -297,7 +852,7 @@ index a9532d8..0ea22a9 100644
    if(err!=VK_SUCCESS)
      throw std::system_error(Tempest::GraphicsErrc::InvalidShaderModule);
    return graphicsPipeline;
-@@ -397,7 +398,8 @@ VCompPipeline::VCompPipeline(VDevice& device, const VShader& comp)
+@@ -397,7 +415,8 @@ VCompPipeline::VCompPipeline(VDevice& device, const VShader& comp)
    VkPipelineCreateFlags2CreateInfo createFlags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
    createFlags2.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
  
@@ -307,7 +862,7 @@ index a9532d8..0ea22a9 100644
    shader         = Detail::DSharedPtr<const VShader*>{&comp};
  
    VkDevice dev = device.device.impl;
-@@ -419,7 +421,7 @@ VCompPipeline::VCompPipeline(VDevice& device, const VShader& comp)
+@@ -419,7 +438,7 @@ VCompPipeline::VCompPipeline(VDevice& device, const VShader& comp)
        createFlags2.pNext = info.pNext;
        info.pNext         = &createFlags2;
        }
@@ -316,7 +871,7 @@ index a9532d8..0ea22a9 100644
      if(err!=VK_SUCCESS)
        throw std::system_error(Tempest::GraphicsErrc::InvalidShaderModule);
  
-@@ -477,7 +479,7 @@ VkPipeline VCompPipeline::instance(VkPipelineLayout pLay) {
+@@ -477,7 +496,7 @@ VkPipeline VCompPipeline::instance(VkPipelineLayout pLay) {
      info.flags              = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
      info.basePipelineHandle = impl;
      info.basePipelineIndex  = -1;
@@ -346,10 +901,20 @@ index 4e4ba70..242fae6 100644
      VkPipeline           impl           = VK_NULL_HANDLE;
  
 diff --git a/Engine/gapi/vulkan/vpushdescriptor.cpp b/Engine/gapi/vulkan/vpushdescriptor.cpp
-index a921980..85a88c3 100644
+index a921980..a327c3f 100644
 --- a/Engine/gapi/vulkan/vpushdescriptor.cpp
 +++ b/Engine/gapi/vulkan/vpushdescriptor.cpp
-@@ -24,14 +24,25 @@ VPushDescriptor::VPushDescriptor(VDevice &dev)
+@@ -1,5 +1,9 @@
+ #if defined(TEMPEST_BUILD_VULKAN)
+ #include "vpushdescriptor.h"
++#if defined(RGDS)
++#include <bit>
++#include "qa.h"
++#endif
+
+ #include "gapi/vulkan/vaccelerationstructure.h"
+ #include "gapi/vulkan/vtexture.h"
+@@ -24,14 +28,25 @@ VPushDescriptor::VPushDescriptor(VDevice &dev)
    }
  
  VPushDescriptor::~VPushDescriptor() {
@@ -376,7 +941,7 @@ index a921980..85a88c3 100644
  
    resPool.reserve(resPool.size());
    for(auto& i:resPool) {
-@@ -49,8 +60,12 @@ void VPushDescriptor::onNextCmdChunk() {
+@@ -49,8 +64,12 @@ void VPushDescriptor::onNextCmdChunk() {
    lastSmpHeap = nullptr;
    }
  
@@ -391,7 +956,7 @@ index a921980..85a88c3 100644
    const bool trackCapacity = !dev.props.hasPoolOutOfMemory;
  
    VkResult ret = VK_SUCCESS;
-@@ -86,6 +101,10 @@ VkDescriptorSet VPushDescriptor::allocSet(const LayoutDesc& lay) {
+@@ -86,6 +105,10 @@ VkDescriptorSet VPushDescriptor::allocSet(const LayoutDesc& lay) {
      vkAssert(ret);
      if(trackCapacity)
        descPool.back().remaining = remaining;
@@ -402,27 +967,103 @@ index a921980..85a88c3 100644
      return desc;
      }
    vkAssert(ret);
-@@ -189,14 +208,16 @@ void VPushDescriptor::bindHeap(VkCommandBuffer cmd, const DSharedPtr<VDescriptor
+@@ -189,14 +212,92 @@ void VPushDescriptor::bindHeap(VkCommandBuffer cmd, const DSharedPtr<VDescriptor
      }
    }
  
 -VkDescriptorSet VPushDescriptor::push(const PushBlock& pb, const LayoutDesc& lay, const Bindings& binding) {
 -  auto set = allocSet(lay);
++#if defined(RGDS)
++uint32_t VPushDescriptor::changed(VkDescriptorSetLayout layout, const LayoutDesc& lay, const Bindings& binding) {
++  if(lay.active>0xffu || lay.array!=0)
++    return lay.active;
++  auto& sets = reusable.find(layout)->second;
++  if(sets.previous.size()<sets.next)
++    sets.previous.resize(sets.next);
++  auto& old = sets.previous[sets.next-1];
++  uint32_t mask = lay.active;
++  // A recycled VkBuffer or VkImageView handle can compare equal after destruction.
++  // Use the resource lifetime and all view parameters, never hash or retain pointers.
++  for(uint32_t bits = lay.active; bits!=0; bits &= bits-1) {
++    const auto i   = std::countr_zero(bits);
++    const auto bit = 1u << i;
++    auto       src = binding.data[i];
++    Resource value;
++    switch(lay.bindings[i]) {
++      case ShaderReflection::Ubo:
++      case ShaderReflection::SsboR:
++      case ShaderReflection::SsboRW:
++        value.serial = src!=nullptr ? reinterpret_cast<VBuffer*>(src)->serial : 0;
++        value.offset = binding.offset[i];
++        break;
++      case ShaderReflection::Texture:
++      case ShaderReflection::Image:
++      case ShaderReflection::ImgR:
++      case ShaderReflection::ImgRW: {
++        auto tex = reinterpret_cast<VTexture*>(src);
++        if(tex->isSwapchainImage()) {
++          old.valid &= ~bit;
++          continue;
++          }
++        value.serial = tex->serial;
++        value.map    = binding.map[i];
++        value.offset = binding.offset[i];
++        if(lay.bindings[i]==ShaderReflection::Texture)
++          value.smp = binding.smp[i];
++        break;
++        }
++      case ShaderReflection::Sampler:
++        value.smp = binding.smp[i];
++        break;
++      default:
++        old.valid &= ~bit;
++        continue;
++      }
++    if((old.valid & bit)!=0 && old.value[i]==value) {
++      mask &= ~bit;
++      } else {
++      old.valid |= bit;
++      old.value[i] = value;
++      }
++    }
++  return mask;
++  }
++#endif
++
 +VkDescriptorSet VPushDescriptor::push(VkDescriptorSetLayout setLayout, const LayoutDesc& lay, const Bindings& binding) {
 +  auto set = allocSet(setLayout, lay);
++#if defined(RGDS)
++  auto active = lay.active;
++  static const bool memoize = Rgds::Qa::enabled("sets");
++  if(memoize) {
++    active = changed(setLayout, lay, binding);
++#if defined(RGDS_QA)
++    ++Rgds::Qa::sets.total;
++    Rgds::Qa::sets.saved += std::popcount(uint32_t(active ^ lay.active));
++#endif
++    if(active==0) {
++#if defined(RGDS_QA)
++      ++Rgds::Qa::sets.hit;
++#endif
++      return set;
++      }
++    }
++#else
++  const auto& active = lay.active;
++#endif
  
    WriteInfo              winfo[MaxBindings] = {};
    VkWriteDescriptorSet   wr   [MaxBindings] = {};
    uint32_t               cntWr = 0;
  
    for(size_t i=0; i<MaxBindings; ++i) {
-+    if((lay.active & (1u<<i))==0)
++    if((active & (1u<<i))==0)
 +      continue;
      auto  cls = lay.bindings[i];
      auto& wx  = wr[cntWr];
      VPushDescriptor::write(dev, wx, winfo[cntWr], uint32_t(i), cls,
 diff --git a/Engine/gapi/vulkan/vpushdescriptor.h b/Engine/gapi/vulkan/vpushdescriptor.h
-index 6885f93..2ce6593 100644
+index 6885f93..3a962fe 100644
 --- a/Engine/gapi/vulkan/vpushdescriptor.h
 +++ b/Engine/gapi/vulkan/vpushdescriptor.h
 @@ -4,6 +4,9 @@
@@ -444,7 +1085,7 @@ index 6885f93..2ce6593 100644
  
      static void     write(VDevice &dev, VkWriteDescriptorSet &wx, WriteInfo &infoW, uint32_t dstBinding,
                            ShaderReflection::Class cls, AbstractGraphicsApi::NoCopy *data, uint32_t offset, const ComponentMapping& mapping, const Sampler &smp);
-@@ -60,11 +63,18 @@ class VPushDescriptor {
+@@ -60,11 +63,31 @@ class VPushDescriptor {
        VPoolCache::PoolCapacity remaining;
        };
  
@@ -455,7 +1096,20 @@ index 6885f93..2ce6593 100644
      void            bindHeap(VkCommandBuffer cmd, const DSharedPtr<VDescriptorHeap*>& res, const DSharedPtr<VDescriptorHeap*>& smp);
  
 +#ifdef RGDS
++    struct Resource {
++      uint64_t         serial = 0;
++      uint32_t         offset = 0;
++      ComponentMapping map = {};
++      Sampler          smp = {};
++      bool operator==(const Resource&) const = default;
++      };
++    struct Previous {
++      Resource value[8];
++      uint32_t valid = 0;
++      };
++    uint32_t changed(VkDescriptorSetLayout layout, const LayoutDesc& lay, const Bindings& binding);
 +    struct Sets {
++      std::vector<Previous> previous;
 +      std::vector<VkDescriptorSet> handles;
 +      size_t next = 0;
 +      };
@@ -464,6 +1118,40 @@ index 6885f93..2ce6593 100644
      std::vector<DescPool> descPool;
      std::vector<ResPool>  resPool;
      std::vector<DSharedPtr<VDescriptorHeap*>> memHeap;
+diff --git a/Engine/gapi/vulkan/vtexture.cpp b/Engine/gapi/vulkan/vtexture.cpp
+index 1bff06e..47f08f9 100644
+--- a/Engine/gapi/vulkan/vtexture.cpp
++++ b/Engine/gapi/vulkan/vtexture.cpp
+@@ -9,6 +9,12 @@ using namespace Tempest;
+ using namespace Tempest::Detail;
+
+ VTexture::VTexture(VTexture&& other) {
++#if defined(RGDS)
++  std::swap(serial, other.serial);
++#if defined(RGDS_QA)
++  std::swap(assetBytes, other.assetBytes);
++#endif
++#endif
+   std::swap(impl,           other.impl);
+   std::swap(imgView,        other.imgView);
+   std::swap(format,         other.format);
+diff --git a/Engine/gapi/vulkan/vtexture.h b/Engine/gapi/vulkan/vtexture.h
+index 0fa6d1e..c2e07b5 100644
+--- a/Engine/gapi/vulkan/vtexture.h
++++ b/Engine/gapi/vulkan/vtexture.h
+@@ -19,6 +19,12 @@ class VSwapchain;
+
+ class VTexture : public AbstractGraphicsApi::Texture {
+   public:
++#if defined(RGDS)
++    uint64_t serial = VAllocator::nextResource();
++#if defined(RGDS_QA)
++    int64_t  assetBytes = 0;
++#endif
++#endif
+     VTexture()=default;
+     VTexture(VTexture &&other);
+     ~VTexture();
 diff --git a/Engine/gapi/vulkanapi.cpp b/Engine/gapi/vulkanapi.cpp
 index 3be70dd..11315af 100644
 --- a/Engine/gapi/vulkanapi.cpp
@@ -501,6 +1189,121 @@ index 3be70dd..11315af 100644
    }
  
  std::shared_ptr<AbstractGraphicsApi::Fence> VulkanApi::submit(Device *d, CommandBuffer* cmd) {
+diff --git a/Engine/graphics/encoder.cpp b/Engine/graphics/encoder.cpp
+index a7f5a06..a061645 100644
+--- a/Engine/graphics/encoder.cpp
++++ b/Engine/graphics/encoder.cpp
+@@ -1,4 +1,9 @@
+ #include "encoder.h"
++#if defined(RGDS)
++#include "gapi/vulkan/vcommandbuffer.h"
++#include "gapi/vulkan/vbuffer.h"
++#include "gapi/vulkan/vtexture.h"
++#endif
+
+ #include <Tempest/Attachment>
+ #include <Tempest/ZBuffer>
+@@ -26,7 +31,48 @@ Encoder<CommandBuffer> &Encoder<CommandBuffer>::operator =(Encoder<CommandBuffer
+   return *this;
+   }
+
++#if defined(RGDS)
++Encoder<CommandBuffer>::Encoder(AbstractGraphicsApi::CommandBuffer& part) : impl(&part) {
++  state.stage = Rendering;
++  state.borrowed = true;
++  }
++
++void Encoder<CommandBuffer>::requestSections(size_t count) {
++  if(auto buffer = dynamic_cast<Detail::VCommandBuffer*>(impl))
++    buffer->requestSections(count);
++  }
++
++bool Encoder<CommandBuffer>::retainSections(const std::vector<uint64_t>& key) {
++  auto& buffer = dynamic_cast<Detail::VCommandBuffer&>(*impl);
++  return buffer.retainSections(key);
++  }
++
++uint64_t Encoder<CommandBuffer>::resourceId(const StorageBuffer& buffer) {
++  const auto ptr = static_cast<const Detail::VBuffer*>(buffer.impl.impl.handler);
++  return ptr ? ptr->serial : 0;
++  }
++
++uint64_t Encoder<CommandBuffer>::resourceId(const Texture2d& texture) {
++  const auto ptr = static_cast<const Detail::VTexture*>(texture.impl.handler);
++  return ptr ? ptr->serial : 0;
++  }
++
++size_t Encoder<CommandBuffer>::sectionCount() const {
++  auto buffer = dynamic_cast<Detail::VCommandBuffer*>(impl);
++  return buffer ? buffer->sectionCount() : 0;
++  }
++
++Encoder<CommandBuffer> Encoder<CommandBuffer>::section(size_t index) const {
++  auto& buffer = dynamic_cast<Detail::VCommandBuffer&>(*impl);
++  return Encoder(buffer.section(index));
++  }
++#endif
++
+ Encoder<Tempest::CommandBuffer>::~Encoder() noexcept(false) {
++#if defined(RGDS)
++  if(state.borrowed)
++    return;
++#endif
+   if(impl==nullptr)
+     return;
+   if(state.stage==Rendering)
+@@ -291,6 +337,12 @@ void Tempest::Encoder<Tempest::CommandBuffer>::implSetFramebuffer(const Attachme
+     }
+
+   impl->beginRendering(fbo, rtSize+(zd ? 1 : 0), w, h);
++#if defined(RGDS)
++  if(sectionCount()) {
++    state.curCompute = nullptr;
++    state.curPipeline = nullptr;
++    }
++#endif
+   state.stage = Rendering;
+   }
+
+diff --git a/Engine/graphics/encoder.h b/Engine/graphics/encoder.h
+index 457666d..c5146ad 100644
+--- a/Engine/graphics/encoder.h
++++ b/Engine/graphics/encoder.h
+@@ -101,6 +101,14 @@ class Encoder<Tempest::CommandBuffer> {
+     void draw(const VertexBuffer<T>& vbo, const IndexBuffer<I>& ibo, size_t offset, size_t count, size_t firstInstance, size_t instanceCount)
+          { implDraw(vbo.impl,sizeof(T),ibo.impl,Detail::indexCls<I>(),offset,count,firstInstance,instanceCount); }
+
++#if defined(RGDS)
++    void    requestSections(size_t count);
++    bool    retainSections(const std::vector<uint64_t>& key);
++    static uint64_t resourceId(const StorageBuffer& buffer);
++    static uint64_t resourceId(const Texture2d& texture);
++    size_t  sectionCount() const;
++    Encoder section(size_t index) const;
++#endif
+     void drawIndirect(const StorageBuffer& indirect, size_t offset);
+
+     void dispatchMesh(size_t x, size_t y=1, size_t z=1);
+@@ -121,6 +129,9 @@ class Encoder<Tempest::CommandBuffer> {
+
+   private:
+     explicit Encoder(CommandBuffer* ow);
++#if defined(RGDS)
++    explicit Encoder(AbstractGraphicsApi::CommandBuffer& part);
++#endif
+
+     enum Stage : uint8_t {
+       None = 0,
+@@ -132,6 +143,9 @@ class Encoder<Tempest::CommandBuffer> {
+       const AbstractGraphicsApi::Pipeline*     curPipeline = nullptr;
+       const AbstractGraphicsApi::CompPipeline* curCompute  = nullptr;
+       Stage                                    stage       = None;
++#if defined(RGDS)
++      bool                                     borrowed    = false;
++#endif
+       };
+
+     AbstractGraphicsApi::CommandBuffer* impl = nullptr;
 diff --git a/Engine/math/matrix.cpp b/Engine/math/matrix.cpp
 index c69cc4a..ccfe683 100644
 --- a/Engine/math/matrix.cpp
@@ -567,3 +1370,58 @@ index 28439b3..e092af3 100644
  #elif defined(__UNIX__)
    static SystemApi& api = []() -> SystemApi& {
  #if defined(TEMPEST_BUILD_WAYLAND)
+diff --git a/Engine/thirdparty/openal-soft/alc/backends/alsa.cpp b/Engine/thirdparty/openal-soft/alc/backends/alsa.cpp
+index b0acf01..7381d1d 100644
+--- a/Engine/thirdparty/openal-soft/alc/backends/alsa.cpp
++++ b/Engine/thirdparty/openal-soft/alc/backends/alsa.cpp
+@@ -48,6 +48,13 @@
+ #include "core/helpers.h"
+ #include "core/logging.h"
+ #include "dynload.h"
++#if defined(RGDS_QA)
++#include <atomic>
++
++namespace Rgds::Qa {
++std::atomic_uint alsaPolls{}, alsaXruns{}, alsaSuspends{}, alsaCommitErrors{};
++}
++#endif
+ #include "ringbuffer.h"
+
+ #include <alsa/asoundlib.h>
+@@ -429,6 +436,13 @@ std::vector<DevMap> probe_devices(snd_pcm_stream_t stream)
+ int verify_state(snd_pcm_t *handle)
+ {
+     snd_pcm_state_t state{snd_pcm_state(handle)};
++#if defined(RGDS_QA)
++    Rgds::Qa::alsaPolls.fetch_add(1, std::memory_order_relaxed);
++    if(state==SND_PCM_STATE_XRUN)
++        ++Rgds::Qa::alsaXruns;
++    if(state==SND_PCM_STATE_SUSPENDED)
++        ++Rgds::Qa::alsaSuspends;
++#endif
+
+     switch(state)
+     {
+@@ -574,6 +588,9 @@ int AlsaPlayback::mixerProc()
+             snd_pcm_sframes_t commitres{snd_pcm_mmap_commit(mPcmHandle, offset, frames)};
+             if(commitres < 0 || static_cast<snd_pcm_uframes_t>(commitres) != frames)
+             {
++#if defined(RGDS_QA)
++                ++Rgds::Qa::alsaCommitErrors;
++#endif
+                 ERR("mmap commit error: %s\n",
+                     snd_strerror(commitres >= 0 ? -EPIPE : static_cast<int>(commitres)));
+                 break;
+@@ -650,6 +667,12 @@ int AlsaPlayback::mixerNoMMapProc()
+ #endif
+             case -EPIPE:
+             case -EINTR:
++#if defined(RGDS_QA)
++                if(ret==-EPIPE)
++                    ++Rgds::Qa::alsaXruns;
++                if(ret==-ESTRPIPE)
++                    ++Rgds::Qa::alsaSuspends;
++#endif
+                 ret = snd_pcm_recover(mPcmHandle, static_cast<int>(ret), 1);
+                 if(ret < 0)
+                     avail = 0;

@@ -2,6 +2,9 @@
 
 #include <vector>
 #include <memory>
+#if defined(RGDS)
+#include <deque>
+#endif
 
 #include <zenkit/vobs/Misc.hh>
 
@@ -17,6 +20,9 @@ class VisualFx;
 class Vob;
 class StaticObj;
 class Interactive;
+#if defined(RGDS)
+class Pose;
+#endif
 class World;
 class Serialize;
 class TriggerEvent;
@@ -171,6 +177,12 @@ class WorldObjects final {
     std::vector<CollisionZone*>        collisionZn;
     std::vector<std::unique_ptr<Vob>>  rootVobs;
 
+#if defined(RGDS)
+    // The space index stores interactive objects in insertion order.
+    // References to deque elements remain valid when more objects spawn.
+    std::deque<uint8_t>                activeMobs;
+    std::vector<Pose*>                 quietPoses;
+#endif
     SpaceIndex<Interactive>            interactiveObj;
     SpaceIndex<Item>                   items;
 
@@ -182,6 +194,14 @@ class WorldObjects final {
     std::vector<EffectState>           effects;
 
     std::vector<std::unique_ptr<Npc>>  npcArr;
+#if defined(RGDS)
+    std::vector<const Npc*>            idOwners;
+    std::vector<const int32_t*>        liveIds;
+    uint64_t                           idEpoch = 0;
+    std::vector<Npc*>                  poseOwners, poseList;
+    uint64_t                           poseEpoch = 0;
+    bool                               updateQueuedPoses(uint64_t dt);
+#endif
     std::vector<std::unique_ptr<Npc>>  npcInvalid; // dead or invalid TA
     std::vector<std::unique_ptr<Npc>>  npcRemoved; // removed, but may have a dangling references in game
     std::vector<Npc*>                  npcNear;

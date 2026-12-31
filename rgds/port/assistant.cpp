@@ -1,4 +1,6 @@
 #include "assistant.h"
+#include "qa.h"
+#include <stdexcept>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -47,6 +49,18 @@ bool Assistant::due(uint32_t ms) {
 void Assistant::update(Status status) {
   if(status==state)
     return;
+  static const bool panel=Qa::enabled("panel");
+  if(panel && !dirty && !name && !touching && !flash.w && page==Character &&
+     state.mode==Status::Game && status.mode==Status::Game && fitsClock(state.clock) && fitsClock(status.clock)) {
+    // The two strings have no effect on layout, button hit testing or
+    // the quest selection. A change to any other field takes the full path.
+    state.clock=status.clock;
+    state.focus=status.focus;
+    if(status==state) {
+      pendingFields=true;
+      return;
+    }
+  }
   if(status.mode!=state.mode || status.choices!=state.choices)
     cancelTouch();
   if(status.location!=state.location || status.mode==Status::Loading) {
@@ -441,10 +455,65 @@ void Assistant::list() {
   }
 }
 
+bool Assistant::fitsClock(std::string_view s) const {
+  int w=0;
+  while(!s.empty()) {
+    w+=glyphs.advance(glyphs.next(s),18);
+    // Centered at x=116. Allow for a full last glyph past its advance.
+    if(w>206)
+      return false;
+  }
+  return true;
+}
+
+void Assistant::repaintFields() {
+  for(const auto r:{clockRect,focusRect}) {
+    for(int y=r.y; y<r.y+r.h; ++y) {
+      const auto at=size_t(y*width+r.x);
+      std::memcpy(pixels.data()+at,theme.data()+at*4,size_t(r.w)*4);
+    }
+  }
+  center(116,100,state.clock,ivory,18);
+  text(left,412,"目标",gold);
+  text(331,412,state.focus.empty() ? "无" : state.focus,ivory,20,right-331);
+}
+
+void Assistant::blit(uint8_t* framebuffer, size_t pitch) const {
+  const auto copy=[&](Rect r) {
+    for(int y=r.y; y<r.y+r.h; ++y) {
+      auto* dst=framebuffer+size_t(y)*pitch+size_t(r.x)*4;
+      std::memcpy(dst,pixels.data()+y*width+r.x,size_t(r.w)*4);
+    }
+  };
+  if(changedFields) {
+    copy(clockRect);
+    copy(focusRect);
+  } else {
+    copy({0,0,width,height});
+  }
+}
+
 const uint32_t* Assistant::redraw(uint32_t ms) {
   if(flash.w && int32_t(ms-flashUntil)>=0) {
     flash={};
     dirty=true;
+  }
+  changedFields=false;
+  if(pendingFields) {
+    pendingFields=false;
+    if(!dirty && !pixels.empty()) {
+      repaintFields();
+      static const bool check=Qa::enabled("check_panel");
+      if(check) {
+        const auto partial=pixels;
+        dirty=true;
+        redraw(ms);
+        if(partial!=pixels)
+          throw std::logic_error("QA lower display differs from a full redraw");
+      }
+      changedFields=true;
+      return pixels.data();
+    }
   }
   if(!dirty || pixels.empty())
     return nullptr;

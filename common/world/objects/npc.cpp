@@ -1,4 +1,7 @@
 #include "npc.h"
+#if defined(RGDS)
+#include "qa.h"
+#endif
 
 #include <Tempest/Matrix4x4>
 #include <Tempest/Log>
@@ -203,6 +206,9 @@ Npc::Npc(World &owner, size_t instance, std::string_view waypoint, NpcProcessPol
   }
 
 Npc::~Npc(){
+#if defined(RGDS)
+  handleEpoch.fetch_add(1,std::memory_order_relaxed);
+#endif
   if(currentInteract)
     currentInteract->detach(*this,true);
   }
@@ -256,6 +262,9 @@ void Npc::save(Serialize &fout, size_t id, std::string_view directory) {
 void Npc::load(Serialize &fin, size_t id, std::string_view directory) {
   fin.setEntry("worlds/",fin.worldName(),directory,id,"/data");
 
+#if defined(RGDS)
+  handleEpoch.fetch_add(1,std::memory_order_relaxed);
+#endif
   hnpc = std::make_shared<zenkit::INpc>();
   hnpc->user_ptr        = this;
   fin.readNpc(owner.script().getVm(), hnpc);

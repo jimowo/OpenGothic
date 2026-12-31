@@ -1,0 +1,6 @@
+1800 right:1800
+4400 left:2100
+7000 weapon
+9200 left:900
+10600 right:1200
+12600 weapon

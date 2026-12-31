@@ -27,6 +27,8 @@ uint32_t DrawClusters::alloc(const PackedMesh::Cluster* cx, size_t firstMeshlet,
     parent.commandId = commandId;
     parent.bucketId = bucketId;
     parent.childCount = uint32_t(meshletCount);
+    for(size_t i=0; i<meshletCount; ++i)
+      groupEnd[ret+1+i] = uint32_t(ret+1+meshletCount);
     }
 #endif
   for(size_t i=0; i<meshletCount; ++i) {
@@ -70,6 +72,9 @@ void DrawClusters::free(uint32_t id, uint32_t numCluster) {
     clusters[id + i]              = Cluster();
     clusters[id + i].r            = -1;
     clusters[id + i].meshletCount = 0;
+#if defined(RGDS)
+    groupEnd[id + i] = 0;
+#endif
     markClusters(id + i);
     }
 
@@ -135,6 +140,9 @@ size_t DrawClusters::implAlloc(size_t count) {
 
   size_t ret = clusters.size();
   clusters.resize(clusters.size() + count);
+#if defined(RGDS)
+  groupEnd.resize(clusters.size());
+#endif
   return ret;
   }
 

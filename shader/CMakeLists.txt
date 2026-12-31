@@ -89,6 +89,25 @@ function(add_shader OUTPUT SOURCE)
     )
 endfunction(add_shader)
 
+if(RGDS)
+  add_shader(qa_ambient.frag lighting/ambient_light.frag -DRGDS -DQA_STASH)
+  add_shader(qa_sky.frag     sky/sky.frag                -DRGDS -DQA_STASH)
+  if(RGDS_QA)
+    add_shader(qa_simple.frag ../rgds/port/qa_simple.frag)
+  endif()
+  add_shader(qa_shift.tese   materials/main.tese -DMESH_TYPE=0 -DWATER -DQA_SHIFT)
+  add_shader(qa_clip.tesc   materials/main.tesc -DMESH_TYPE=0 -DWATER -DQA_CLIP)
+  add_shader(qa_edge.tesc   materials/main.tesc -DMESH_TYPE=0 -DWATER -DQA_EDGE)
+  add_shader(qa_rows_obj.vert materials/main.vert -DMESH_TYPE=1 -DQA_ROWS)
+  add_shader(qa_rows_ani.vert materials/main.vert -DMESH_TYPE=2 -DQA_ROWS)
+  add_shader(qa_rows_mph.vert materials/main.vert -DMESH_TYPE=3 -DQA_ROWS)
+  add_shader(qa_early_lnd_g_at.frag materials/main.frag -DFLAT_NORMAL -DGBUFFER -DATEST -DSIMPLE_MAT -DQA_EARLY)
+  add_shader(qa_early_obj_g_at.frag materials/main.frag -DGBUFFER -DATEST -DSIMPLE_MAT -DQA_EARLY)
+  add_shader(qa_plain_lnd_g_at.frag materials/main.frag -DFLAT_NORMAL -DGBUFFER -DATEST -DSIMPLE_MAT)
+  add_shader(qa_plain_obj_g_at.frag materials/main.frag -DGBUFFER -DATEST -DSIMPLE_MAT)
+  add_shader(qa_plain_obj_g.frag    materials/main.frag -DGBUFFER -DSIMPLE_MAT)
+endif()
+
 # Ubershader flags:
 #   MESH_TYPE  - type of mesh enum{landscape, object, skinned, morph, pfx}
 #   SHADOW_MAP - output is shadowmap

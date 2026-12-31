@@ -75,6 +75,16 @@ class MdlVisual final {
     bool                           isUsingTorch() const;
 
     const Pose&                    pose() const { return *skInst; }
+#if defined(RGDS)
+    void prefetchCenter() const { __builtin_prefetch(&skInst); }
+    void prefetchHeader() const {
+      __builtin_prefetch(&skInst);
+      __builtin_prefetch(&pos);
+      }
+    void prefetchPose() const {
+      __builtin_prefetch(skInst.get());
+      }
+#endif
     bool                           updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint64_t dt, bool force);
     void                           processLayers  (World& world);
     bool                           processEvents(World& world, uint64_t &barrier, Animation::EvCount &ev);

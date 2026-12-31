@@ -16,6 +16,12 @@ class Npc;
 class Pose final {
   public:
     Pose();
+#if defined(RGDS)
+    Pose(const Pose&) = delete;
+    Pose& operator=(const Pose&) = delete;
+    uint64_t paletteId() const { return palette; }
+    uint64_t revision() const { return version; }
+#endif
 
     enum Flags {
       NoFlags       = 0,
@@ -50,6 +56,17 @@ class Pose final {
     bool               update(uint64_t tickCount, bool force);
 
     void               processLayers(AnimationSolver &solver, uint64_t tickCount);
+#if defined(RGDS)
+    bool hasPendingLayers() const { return hasTransitions!=0; }
+    bool updateMobsi(uint64_t tickCount, bool force, bool& reused);
+    bool quietMobsi(uint64_t tickCount, bool rest) const {
+      // With no layers, update() only changes lastUpdate after the initial
+      // skeleton build. Changes to the object matrix mark the pose dirty.
+      const bool idle = rest && !needToUpdate && lastUpdate!=0 && lay.empty();
+      return lastUpdate<tickCount && (idle || (settled && silent));
+      }
+    void advanceMobsi(uint64_t tickCount) { lastUpdate = tickCount; }
+#endif
     bool               processEvents(uint64_t& barrier, uint64_t now, Animation::EvCount &ev) const;
 
     Tempest::Vec3      animMoveSpeed(uint64_t tickCount, uint64_t dt) const;
@@ -76,6 +93,9 @@ class Pose final {
     uint16_t           comboLength() const;
 
     float              translateY() const { return trY; }
+#if defined(RGDS)
+    void               prefetchY() const { __builtin_prefetch(&trY); }
+#endif
     auto               rootNode() const -> const Tempest::Matrix4x4;
     auto               rootBone() const -> const Tempest::Matrix4x4;
     auto               bone(size_t id) const -> const Tempest::Matrix4x4&;
@@ -141,6 +161,13 @@ class Pose final {
     uint64_t                        lastUpdate=0;
     ComboState                      combo;
     bool                            needToUpdate = true;
+#if defined(RGDS)
+    uint64_t                        palette = 0;
+    uint64_t                        version = 0;
+    bool                            settled = false;
+    bool                            silent = false;
+    bool                            canReuseMobsi() const;
+#endif
     uint8_t                         hasEvents = 0;
     uint8_t                         isFlyCombined = 0;
     uint8_t                         hasTransitions = 0;

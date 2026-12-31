@@ -6,4 +6,5 @@
 /data.sha256
 /qa/
 /releases/
+/port/__pycache__/
 /-

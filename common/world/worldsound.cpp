@@ -1,4 +1,9 @@
 #include "worldsound.h"
+#if defined(RGDS_QA)
+#include "qa.h"
+#include <cstdio>
+#include <random>
+#endif
 
 #include <Tempest/SoundEffect>
 
@@ -233,8 +238,22 @@ void WorldSound::tick(Npc& player) {
 
     i.current        = Gothic::inst().emitWorldSound(T_Vob, name, i.pos, i.sndRadius, false, 1.f, &owner);
     i.restartTimeout = owner.tickCount() + i.delay;
-    if(i.delayVar>0)
-      i.restartTimeout += uint64_t(std::rand())%i.delayVar;
+    if(i.delayVar>0) {
+#if defined(RGDS_QA)
+      // Ambient effects finish on the audio clock. Their restart count
+      // can change when the same fixed game steps render faster.
+      static const bool replay = Rgds::Qa::config().stepMs!=0 && !Rgds::Qa::enabled("shared_rng");
+      if(replay) {
+        thread_local std::minstd_rand randomDelay{1};
+        i.restartTimeout += uint64_t(randomDelay())%i.delayVar;
+        } else
+#endif
+        i.restartTimeout += uint64_t(std::rand())%i.delayVar;
+#if defined(RGDS_QA)
+      if(Rgds::Qa::enabled("gestures"))
+        std::fprintf(stderr,"QA_SOUND %lld %llu %.*s\n",(long long)Rgds::Qa::gameMs(),(unsigned long long)(i.restartTimeout-owner.tickCount()),int(name.size()),name.data());
+#endif
+      }
 
     if(!i.loop)
       i.active = false;

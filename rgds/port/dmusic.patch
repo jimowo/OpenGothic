@@ -1,0 +1,209 @@
+diff --git a/src/Message.c b/src/Message.c
+index 557f840..85a1b20 100644
+--- a/src/Message.c
++++ b/src/Message.c
+@@ -58,11 +58,33 @@ static DmResult DmMessageQueue_growBlocks(DmMessageQueue* slf) {
+ static DmResult DmMessageQueue_growQueue(DmMessageQueue* slf) {
+ 	size_t new_capacity =
+ 	    slf->queue_capacity != 0 ? slf->queue_capacity + DmInt_MESSAGE_QUEUE_GROWTH : DmInt_MESSAGE_QUEUE_GROWTH;
++#ifdef RGDS
++	extern size_t rgdsMusicCapacity(size_t capacity, size_t fallback);
++	new_capacity = rgdsMusicCapacity(slf->queue_capacity, new_capacity);
++	extern bool rgdsMusicPriorities(void);
++	const bool indexed = rgdsMusicPriorities();
++	const size_t stride = sizeof(DmMessageQueueItem*) + (indexed ? sizeof(uint64_t) : 0);
++	if (new_capacity <= slf->queue_capacity || new_capacity > SIZE_MAX / stride) {
++		return DmResult_MEMORY_EXHAUSTED;
++	}
++	DmMessageQueueItem** new_queue = Dm_alloc(stride * new_capacity);
++#else
+ 	DmMessageQueueItem** new_queue = Dm_alloc(sizeof(DmMessageQueueItem*) * new_capacity);
++#endif
+ 	if (new_queue == NULL) {
+ 		return DmResult_MEMORY_EXHAUSTED;
+ 	}
+
++#ifdef RGDS
++	// One allocation on the 64-bit target. A failed growth leaves the
++	// old pointer table and its parallel ordering keys intact.
++	_Static_assert(sizeof(void*) == sizeof(uint64_t), "64-bit queue");
++	uint64_t* keys = indexed ? (uint64_t*) (new_queue + new_capacity) : NULL;
++	if (keys && slf->queue_length) {
++		memcpy(keys, slf->priorities, slf->queue_length * sizeof(uint64_t));
++	}
++	slf->priorities = keys;
++#endif
+ 	if (slf->queue != NULL) {
+ 		memcpy(new_queue, slf->queue, sizeof(DmMessageQueueItem*) * slf->queue_length);
+ 		Dm_free(slf->queue);
+@@ -94,26 +116,58 @@ static int DmMessage_sort(DmMessage* a, DmMessage* b) {
+ 	return 0;
+ }
+
++#ifdef RGDS
++static uint64_t DmMessage_priority(const DmMessage* m) {
++	return ((uint64_t) m->time << 32) | (uint32_t) m->type;
++}
++#endif
++
++static inline int DmMessageQueue_order(DmMessageQueue* slf, size_t i, size_t j) {
++#ifdef RGDS
++	if (slf->priorities) {
++		const uint64_t a = slf->priorities[i], b = slf->priorities[j];
++		return (a > b) - (a < b);
++	}
++#endif
++	return DmMessage_sort(&slf->queue[i]->data, &slf->queue[j]->data);
++}
++
++static inline void DmMessageQueue_swap(DmMessageQueue* slf, size_t i, size_t j) {
++	DmMessageQueueItem* oth = slf->queue[i];
++	slf->queue[i] = slf->queue[j];
++	slf->queue[j] = oth;
++#ifdef RGDS
++	if (slf->priorities) {
++		const uint64_t tmp = slf->priorities[i];
++		slf->priorities[i] = slf->priorities[j];
++		slf->priorities[j] = tmp;
++	}
++#endif
++}
++
+ static void DmMessageQueue_heapInsert(DmMessageQueue* slf) {
+ 	size_t slf_i = slf->queue_length - 1;
+
+ 	while (slf_i > 0) {
+ 		size_t parent_i = (slf_i - 1) / 2;
+
+-		int sort = DmMessage_sort(&slf->queue[slf_i]->data, &slf->queue[parent_i]->data);
++		int sort = DmMessageQueue_order(slf, slf_i, parent_i);
+ 		if (sort >= 0) {
+ 			break;
+ 		}
+
+-		DmMessageQueueItem* oth = slf->queue[slf_i];
+-		slf->queue[slf_i] = slf->queue[parent_i];
+-		slf->queue[parent_i] = oth;
++		DmMessageQueue_swap(slf, slf_i, parent_i);
+ 		slf_i = parent_i;
+ 	}
+ }
+
+ static void DmMessageQueue_heapRemove(DmMessageQueue* slf) {
+ 	slf->queue[0] = slf->queue[slf->queue_length];
++#ifdef RGDS
++	if (slf->priorities) {
++		slf->priorities[0] = slf->priorities[slf->queue_length];
++	}
++#endif
+
+ 	size_t slf_i = 0;
+ 	while (slf_i < slf->queue_length - 1) {
+@@ -124,11 +178,11 @@ static void DmMessageQueue_heapRemove(DmMessageQueue* slf) {
+ 		int sort_2 = -2;
+
+ 		if (child_1 < slf->queue_length) {
+-			sort_1 = DmMessage_sort(&slf->queue[slf_i]->data, &slf->queue[child_1]->data);
++			sort_1 = DmMessageQueue_order(slf, slf_i, child_1);
+ 		}
+
+ 		if (child_2 < slf->queue_length) {
+-			sort_2 = DmMessage_sort(&slf->queue[slf_i]->data, &slf->queue[child_2]->data);
++			sort_2 = DmMessageQueue_order(slf, slf_i, child_2);
+ 		}
+
+ 		if ((sort_1 == -2 && sort_2 == -2) || (sort_1 <= 0 && sort_2 <= 0)) {
+@@ -141,7 +195,7 @@ static void DmMessageQueue_heapRemove(DmMessageQueue* slf) {
+ 		} else if (sort_2 == -1 && sort_1 > 0) {
+ 			swap = child_1;
+ 		} else {
+-			int sort_1_2 = DmMessage_sort(&slf->queue[child_1]->data, &slf->queue[child_2]->data);
++			int sort_1_2 = DmMessageQueue_order(slf, child_1, child_2);
+ 			if (sort_1_2 < 0) {
+ 				swap = child_1;
+ 			} else {
+@@ -149,9 +203,7 @@ static void DmMessageQueue_heapRemove(DmMessageQueue* slf) {
+ 			}
+ 		}
+
+-		DmMessageQueueItem* oth = slf->queue[slf_i];
+-		slf->queue[slf_i] = slf->queue[swap];
+-		slf->queue[swap] = oth;
++		DmMessageQueue_swap(slf, slf_i, swap);
+ 		slf_i = swap;
+ 	}
+ }
+@@ -192,7 +244,22 @@ void DmMessageQueue_free(DmMessageQueue* slf) {
+ 	}
+ }
+
+-static DmMessageQueueItem* DmMessageQueue_getAt(DmMessageQueue* slf, size_t time, DmMessageType type) {
++static DmMessageQueueItem* DmMessageQueue_getAt(DmMessageQueue* slf, size_t time, DmMessageType type, size_t* pos) {
++#ifdef RGDS
++	if (slf->priorities) {
++		for (size_t i = 0; i < slf->queue_length; ++i) {
++			const uint64_t key = slf->priorities[i];
++			const int64_t delta = (int64_t) (key >> 32) - (int64_t) time;
++			if (delta > -10 && delta < 10 && (uint32_t) key == (uint32_t) type) {
++				*pos = i;
++				return slf->queue[i];
++			}
++		}
++		return NULL;
++	}
++#else
++	(void) pos;
++#endif
+ 	for (size_t i = 0; i < slf->queue_length; ++i) {
+ 		int64_t delta = (int64_t) slf->queue[i]->data.time - (int64_t) time;
+ 		int64_t d = delta < 0 ? (delta * -1) : delta;
+@@ -210,7 +277,8 @@ DmResult DmMessageQueue_add(DmMessageQueue* slf, DmMessage* msg, uint32_t time,
+ 	}
+
+ 	if (cr != DmQueueConflict_APPEND) {
+-		DmMessageQueueItem* itm = DmMessageQueue_getAt(slf, time, msg->type);
++		size_t pos = 0;
++		DmMessageQueueItem* itm = DmMessageQueue_getAt(slf, time, msg->type, &pos);
+ 		if (itm != NULL) {
+ 			if (cr == DmQueueConflict_KEEP) {
+ 				return DmResult_SUCCESS;
+@@ -218,6 +286,11 @@ DmResult DmMessageQueue_add(DmMessageQueue* slf, DmMessage* msg, uint32_t time,
+
+ 			DmMessage_free(&itm->data);
+ 			DmMessage_copy(msg, &itm->data, time);
++#ifdef RGDS
++			if (slf->priorities) {
++				slf->priorities[pos] = DmMessage_priority(&itm->data);
++			}
++#endif
+ 			return DmResult_SUCCESS;
+ 		}
+ 	}
+@@ -242,6 +315,11 @@ DmResult DmMessageQueue_add(DmMessageQueue* slf, DmMessage* msg, uint32_t time,
+ 	DmMessage_copy(msg, &itm->data, time);
+ 	itm->next = NULL;
+
++#ifdef RGDS
++	if (slf->priorities) {
++		slf->priorities[slf->queue_length] = DmMessage_priority(&itm->data);
++	}
++#endif
+ 	slf->queue[slf->queue_length++] = itm;
+ 	DmMessageQueue_heapInsert(slf);
+ 	return DmResult_SUCCESS;
+diff --git a/src/_Internal.h b/src/_Internal.h
+index 902a55f..1749eab 100644
+--- a/src/_Internal.h
++++ b/src/_Internal.h
+@@ -529,6 +529,11 @@ typedef struct DmMessageQueue {
+ 	size_t queue_length;
+ 	size_t queue_capacity;
+ 	DmMessageQueueItem** queue;
++#ifdef RGDS
++	// Keep each heap position's timestamp and tie breaker beside the
++	// pointer array. Only the ordering metadata is copied.
++	uint64_t* priorities;
++#endif
+
+ 	DmMessageQueueItem* free;
+ 	struct DmMessageQueueBlock {

@@ -1,9 +1,16 @@
 #include "aiqueue.h"
+#if defined(RGDS)
+#include "qa.h"
+#include <stdexcept>
+#endif
 
 #include <limits>
 #include "game/serialize.h"
 
 AiQueue::AiQueue() {
+#if defined(RGDS)
+  cacheOrder = Rgds::Qa::enabled("speech");
+#endif
   }
 
 void AiQueue::save(Serialize& fout) const {
@@ -28,10 +35,17 @@ void AiQueue::load(Serialize& fin) {
     if(i.act==AI_PrintScreen)
       fin.read(i.i2,i.s1);
     }
+#if defined(RGDS)
+  if(cacheOrder)
+    outputOrder = scanOrder();
+#endif
   }
 
 void AiQueue::clear() {
   aiActions.clear();
+#if defined(RGDS)
+  outputOrder = std::numeric_limits<int>::max();
+#endif
   }
 
 void AiQueue::pushBack(AiAction&& a) {
@@ -42,6 +56,10 @@ void AiQueue::pushBack(AiAction&& a) {
       }
     }
   aiActions.push_back(a);
+#if defined(RGDS)
+  if(cacheOrder && a.i0<outputOrder)
+    outputOrder = scanOrder();
+#endif
   }
 
 void AiQueue::pushFront(AiQueue::AiAction&& a) {
@@ -50,15 +68,36 @@ void AiQueue::pushFront(AiQueue::AiAction&& a) {
     assert(a.s1.empty());
     }
   aiActions.push_front(a);
+#if defined(RGDS)
+  if(cacheOrder && a.i0<outputOrder)
+    outputOrder = scanOrder();
+#endif
   }
 
 AiQueue::AiAction AiQueue::pop() {
   auto act = std::move(aiActions.front());
   aiActions.pop_front();
+#if defined(RGDS)
+  if(cacheOrder && act.i0==outputOrder)
+    outputOrder = scanOrder();
+#endif
   return act;
   }
 
 int AiQueue::aiOutputOrderId() const {
+#if defined(RGDS)
+  // Only four dialogue actions contribute. Replacing LookAtNpc with the
+  // same action or clearing a deleted item reference cannot change the key.
+  if(!cacheOrder)
+    return scanOrder();
+  static const bool verify = Rgds::Qa::enabled("check_speech");
+  if(verify && scanOrder()!=outputOrder)
+    throw std::logic_error("QA dialogue output order changed");
+  return outputOrder;
+  }
+
+int AiQueue::scanOrder() const {
+#endif
   int v = std::numeric_limits<int>::max();
   for(auto& i:aiActions)
     if(i.i0<v && (i.act==AI_Output || i.act==AI_OutputSvm || i.act==AI_OutputSvmOverlay || i.act==AI_StopProcessInfo))

@@ -1,4 +1,9 @@
 #include "drawcommands.h"
+#if defined(RGDS)
+#include "qa.h"
+#include "depthtiles.h"
+namespace Qa = Rgds::Qa;
+#endif
 #include <bit>
 
 #include <Tempest/Log>
@@ -119,6 +124,12 @@ void DrawCommands::setBindings(Tempest::Encoder<CommandBuffer>& cmd, const DrawC
     if(cx.isBindless()) {
       cmd.setBinding(L_Diffuse, buckets.textures());
       }
+#if defined(RGDS_QA)
+    else if((Qa::current.mode==Qa::Mode::Swatch && cx.alpha==Material::Solid) ||
+            (Qa::current.mode==Qa::Mode::Texel && cx.qaOpaque)) {
+      cmd.setBinding(L_Diffuse, Resources::fallbackTexture());
+      }
+#endif
     else if(bx.mat.hasFrameAnimation()) {
       uint64_t timeShift = 0;
       auto     frame     = size_t((timeShift+scene.tickCount)/bx.mat.texAniFPSInv);
@@ -129,6 +140,14 @@ void DrawCommands::setBindings(Tempest::Encoder<CommandBuffer>& cmd, const DrawC
       cmd.setBinding(L_Diffuse, *bx.mat.tex);
       }
     auto smp = SceneGlobals::isShadowView(v) ? Sampler::trillinear() : Sampler::anisotrophy();
+#if defined(RGDS_QA)
+    if(Qa::current.mode==Qa::Mode::Trilinear)
+      smp = Sampler::trillinear();
+    if(Qa::current.mode==Qa::Mode::Bilinear)
+      smp = Sampler::bilinear();
+    if(Qa::current.mode==Qa::Mode::Nearest)
+      smp = Sampler::nearest();
+#endif
     cmd.setBinding(L_Sampler, smp);
     }
 
@@ -181,6 +200,38 @@ uint16_t DrawCommands::commandId(const Material& m, Type type, uint32_t bucketId
 
   DrawCmd cx;
   cx.pMain       = pMain;
+#if defined(RGDS)
+  const bool regular = (m.alpha==Material::Solid || m.alpha==Material::AlphaTest) && type!=Pfx && !m.isGhost;
+#if defined(RGDS_QA)
+  if(regular)
+    cx.pSimple = Shaders::inst().materialPipeline(m, type, Shaders::T_Simple, bindless);
+#endif
+  // Use early depth tests only when all source texels are fully opaque.
+  if((Qa::enabled("inspect") || Qa::enabled("early")) && regular && !bindless && !m.hasFrameAnimation())
+    cx.qaOpaque = Resources::qaOpaque(m.tex);
+  // The same texture and alpha test apply. Only constant UV offsets and
+  // alpha weights can bypass the material load in the fragment stage.
+  if(regular && !bindless && !m.hasUvAnimation() && m.alphaWeight==1.f &&
+     !(type==Landscape && m.alpha==Material::Solid))
+    cx.pPlain = Shaders::inst().materialPipeline(m, type, Shaders::T_Plain, false);
+  if(cx.pPlain && cx.qaOpaque && m.alpha==Material::AlphaTest && !m.isTesselated()) {
+    cx.pEarly = Shaders::inst().materialPipeline(m, type, Shaders::T_Early, false);
+    if(type!=Landscape)
+      cx.pEarlyRows = Shaders::inst().materialPipeline(m, type, Shaders::T_EarlyRows, false);
+    }
+  if(regular && !bindless && !m.isTesselated()) {
+    if(type!=Landscape) {
+      cx.pRows = Shaders::inst().materialPipeline(m, type, Shaders::T_Rows, false);
+      if(cx.pPlain)
+        cx.pRowsPlain = Shaders::inst().materialPipeline(m, type, Shaders::T_RowsPlain, false);
+      }
+    }
+  if(m.alpha==Material::Water && type==Landscape) {
+    cx.pShift = Shaders::inst().materialPipeline(m, type, Shaders::T_Shift, bindless);
+    cx.pClip = Shaders::inst().materialPipeline(m, type, Shaders::T_Clip, bindless);
+    cx.pEdge  = Shaders::inst().materialPipeline(m, type, Shaders::T_Edge, bindless);
+    }
+#endif
   cx.pShadow     = pShadow;
   cx.pVsm        = pVsm;
   cx.pHiZ        = pHiZ;
@@ -216,8 +267,16 @@ void DrawCommands::captureDepth(Encoder<CommandBuffer>& enc) {
   enc.copy(image,0,history.buffer,0);
   }
 
+void DrawCommands::prefetchDepth(uint8_t fId) {
+  if(depth[fId].width!=0 && !frozenDepth)
+    depthReader.start(fId, [this](int id) { buildDepth(depth[id]); });
+  }
+
 bool DrawCommands::prepareDepth(const Frustrum& frustum) {
   const auto& history = depth[frameId];
+  const auto prepared = depthReader.wait();
+  if(frozenDepth)
+    return true;
   if(history.width!=frustum.width || history.height!=frustum.height || history.width==0)
     return false;
   // Project into the old view, so a turn only exposes new objects near
@@ -227,10 +286,57 @@ bool DrawCommands::prepareDepth(const Frustrum& frustum) {
     return false;
   cameraTravel = std::sqrt(movementSq);
 
-  depthPixels.resize(history.width*history.height);
-  Resources::device().readBytes(history.buffer,depthPixels.data(),history.buffer.byteSize());
+#if defined(RGDS_QA)
+  // Freeze only after all depth slots contain the same camera.
+  frozenDepth = Qa::current.sample>=0;
+#endif
+  if(prepared!=frameId)
+    buildDepth(history);
+#if defined(RGDS_QA)
+  Qa::current.depthRead = depthRead;
+  Qa::current.depthReduce = depthReduce;
+  Qa::current.depthAsync = prepared==frameId;
+#endif
+  return true;
+  }
+
+void DrawCommands::buildDepth(const DepthHistory& history) {
+#if defined(RGDS_QA)
+  const auto begin = Qa::micros();
+#endif
   const uint32_t width = history.width/8, height = history.height/8;
+  depthPixels.resize(history.width*history.height);
   depthTiles.resize(width*height);
+  static const bool copy  = Qa::enabled("depthcopy");
+  static const bool scan  = Qa::enabled("depthrow");
+  static const bool check = Qa::enabled("check_depth");
+  bool reduced = false;
+  if(copy && history.width%32==0) {
+    Qa::DepthCopy active(depthPixels.data(), depthTiles.data(), history.width, history.height, check);
+    Resources::device().readBytes(history.buffer,depthPixels.data(),history.buffer.byteSize());
+    reduced = active.done;
+    } else {
+    Resources::device().readBytes(history.buffer,depthPixels.data(),history.buffer.byteSize());
+    }
+#if defined(RGDS_QA)
+  const auto read = Qa::micros();
+  depthRead = read-begin;
+#endif
+  if(scan && !reduced && history.width%32==0) {
+    Qa::scanDepth<false>(depthPixels.data(), nullptr, depthTiles.data(), history.width, history.height);
+    reduced = true;
+    }
+  std::vector<float> comparison;
+  if(reduced) {
+#if defined(RGDS_QA)
+    depthReduce = Qa::micros()-read;
+#endif
+    if(!check)
+      return;
+    comparison = depthTiles;
+    } else if(check) {
+    throw std::logic_error("QA depth path inactive");
+    }
   for(uint32_t y=0; y<height; ++y) {
     for(uint32_t x=0; x<width; ++x) {
       const auto* p = depthPixels.data()+8*(width*8*y+x);
@@ -251,7 +357,11 @@ bool DrawCommands::prepareDepth(const Frustrum& frustum) {
 #endif
       }
     }
-  return true;
+#if defined(RGDS_QA)
+  depthReduce = Qa::micros()-read;
+#endif
+  if(check && comparison!=depthTiles)
+    throw std::logic_error("QA depth tile mismatch");
   }
 
 bool DrawCommands::occluded(const Vec3& pos, float radius) const {
@@ -311,7 +421,9 @@ bool DrawCommands::occluded(const Vec3& pos, float radius) const {
 // with no visible instances need neither descriptor updates nor draw calls.
 void DrawCommands::prepareMainView(uint8_t fId) {
   frameId = fId;
+  static const bool active = Qa::enabled("active");
   if(cmdDurtyBit) {
+    haveKeys = false;
     for(auto& old:lastPayload)
       old.clear();
     cmdDurtyBit = false;
@@ -321,12 +433,35 @@ void DrawCommands::prepareMainView(uint8_t fId) {
     std::sort(ord.begin(), ord.end(), [](const DrawCmd* a, const DrawCmd* b) {
       return a->alpha < b->alpha;
       });
+    if(active) {
+      visibleIds.clear();
+      for(auto& history:prior)
+        history.clear();
+      for(size_t i=0; i<ord.size(); ++i) {
+        ord[i]->order = uint16_t(i);
+        ord[i]->visibleCount = 0;
+        }
+      }
     }
 
-  for(auto& draw : cmd)
-    draw.visibleCount = 0;
+  if(!active)
+    for(auto& draw : cmd)
+      draw.visibleCount = 0;
   const auto& frustum = scene.frustrum[SceneGlobals::V_Main];
+  auto&      q     = Qa::current;
+#if defined(RGDS_QA)
+  const auto start = Qa::micros();
+  q.clusters = Qa::Us(clusters.size());
+#endif
+  static const bool regional = Qa::enabled("regions");
+  static const bool skin     = Qa::enabled("skin");
+  static const bool onDemand = skin && Qa::enabled("ondemand");
   const bool useDepth = prepareDepth(frustum);
+#if defined(RGDS_QA)
+  const auto cullStart = Qa::micros();
+  q.depth = cullStart-start;
+  q.depthUsed = useDepth;
+#endif
 #if defined(__aarch64__)
   // Test the four side planes together. Most clusters fail here, so
   // keep the near/far tests off the hot path for rejected objects.
@@ -352,16 +487,88 @@ void DrawCommands::prepareMainView(uint8_t fId) {
   // Workers only read the world and write to their own lists. Accumulate
   // draw counts on the render thread in the original cluster order.
   const auto& materials = buckets.buckets();
-  const size_t parts = clusters.size()<8192 ? 1 : visibleClusters.size();
-  Workers::parallelTasks(parts,[&](size_t part) {
-    auto& list = visibleClusters[part];
+  static const bool balance = Qa::enabled("balance");
+  const size_t lanes = clusters.size()<8192 ? 1 : 4;
+  const size_t parts = (balance && lanes>1) ? visibleClusters.size() : lanes;
+  // Keep a conservative envelope for the four side planes. Each end of
+  // the interval uses the same FMA order as visible(). The upper endpoint
+  // for a negative coordinate uses the lower plane coefficient. A node
+  // rejected here stays outside while the planes stay in this envelope.
+  static const bool guard = Qa::enabled("guard");
+  static const bool catalog = Qa::enabled("catalog");
+  const bool remember = active && catalog && parts>lanes && q.mode==Qa::Mode::Base;
+  std::array<bool,64> identical = {};
+#if defined(RGDS_QA)
+  std::array<size_t,64> skipped = {};
+#endif
+  bool bounded = false;
+  float32x4x4_t lo = {}, hi = {};
+  if(guard) {
+    clusters.takeChanged(changedBounds);
+    const auto center = vld4q_f32(&priorPlanes[0][0]);
+    bounded = parts>lanes;
+    for(size_t k=0; k<4; ++k) {
+      const auto range = vdupq_n_f32(k==3 ? 640.f : 0.03125f);
+      lo.val[k] = vsubq_f32(center.val[k],range);
+      hi.val[k] = vaddq_f32(center.val[k],range);
+      const auto inside = vandq_u32(vcgeq_f32(sides.val[k],lo.val[k]),vcleq_f32(sides.val[k],hi.val[k]));
+      bounded &= vminvq_u32(inside)!=0;
+      }
+    if(!bounded) {
+      std::memcpy(priorPlanes,frustum.f,sizeof(priorPlanes));
+      for(auto& c:candidates)
+        c.valid = false;
+      }
+    }
+  const auto possible = [&](const DrawClusters::Cluster& c) {
+    auto d = vfmaq_n_f32(hi.val[3],c.pos.x<0 ? lo.val[0] : hi.val[0],c.pos.x);
+    d = vfmaq_n_f32(d,c.pos.y<0 ? lo.val[1] : hi.val[1],c.pos.y);
+    d = vfmaq_n_f32(d,c.pos.z<0 ? lo.val[2] : hi.val[2],c.pos.z);
+    return !(vminvq_f32(d)<=-c.r);
+    };
+  const auto scan = [&](size_t first, size_t last, std::vector<uint32_t>& list, size_t part = size_t(-1)) {
     list.clear();
-    const size_t first = clusters.size()*part/parts;
-    const size_t last = clusters.size()*(part+1)/parts;
-    for(size_t i=first; i<last; ++i) {
+    const std::vector<uint32_t>* source = nullptr;
+    if(bounded && part<parts) {
+      auto& c = candidates[part];
+      if(last==first) {
+        c.valid = false;
+        return;
+        }
+      const auto a = changedBounds.begin()+first/32;
+      const auto b = changedBounds.begin()+(last+31)/32;
+      if(std::any_of(a,b,[](uint32_t bits) {return bits!=0;})) {
+        c.valid = false;
+        } else {
+        if(!c.valid || first!=c.first || last!=c.last) {
+          c.first = first;
+          c.last = last;
+          c.leaves.clear();
+          for(size_t i=first; i<last; ++i) {
+            const auto& item = clusters[i];
+            if(item.r<=0 || !possible(item))
+              i += item.childCount;
+            else
+              c.leaves.push_back(uint32_t(i));
+            }
+          c.valid = true;
+          } else {
+#if defined(RGDS_QA)
+          skipped[part] = last-first-c.leaves.size();
+#endif
+          }
+        source = &c.leaves;
+        }
+      }
+    for(size_t at=source ? 0 : first, end=source ? source->size() : last; at<end; ++at) {
+      const auto i = source ? size_t((*source)[at]) : at;
       const auto& cluster = clusters[i];
       if(cluster.r<=0 || !visible(cluster)) {
-        i += cluster.childCount;
+        if(!source)
+          at += cluster.childCount;
+        else if(cluster.childCount)
+          while(at+1<end && (*source)[at+1]<=i+cluster.childCount)
+            ++at;
         continue;
         }
       if(cluster.childCount!=0)
@@ -381,57 +588,239 @@ void DrawCommands::prepareMainView(uint8_t fId) {
         }
       list.push_back(uint32_t(i));
       }
+    };
+
+  std::array<size_t, std::tuple_size_v<decltype(visibleClusters)>+1> cuts;
+  const size_t stride = parts/lanes;
+  for(size_t i=0; i<=parts; ++i) {
+    const auto cut = clusters.size()*i/parts;
+    // Keep the four original boundaries. An extra cut may not separate
+    // a parent from children skipped when that parent is outside the view.
+    if(i%stride==0) {
+      cuts[i] = cut;
+      } else {
+      const auto end = clusters.size()*(i/stride+1)/lanes;
+      cuts[i] = std::min(clusters.splitAfter(cut),end);
+      }
+    }
+  std::atomic<size_t> next{0};
+  Workers::parallelTasks(lanes,[&](size_t lane) {
+#if defined(RGDS_QA)
+    const auto startLane = Qa::micros();
+#endif
+    if(parts==lanes) {
+      scan(cuts[lane],cuts[lane+1],visibleClusters[lane]);
+      } else {
+      for(;;) {
+        const auto part = next.fetch_add(1,std::memory_order_relaxed);
+        if(part>=parts)
+          break;
+        auto& list = visibleClusters[part];
+        scan(cuts[part],cuts[part+1],list,part);
+        if(remember) {
+          // Each worker owns its range and compares the order as well as
+          // the count. A changed source meshlet or material must miss.
+          auto& next = nextKeys[part];
+          auto& prev = visibleKeys[part];
+          next.clear();
+          for(auto i:list) {
+            const auto& c = clusters[i];
+            next.push_back({(uint32_t(c.commandId)<<16)|c.bucketId,c.instanceId,c.firstMeshlet,c.meshletCount});
+            }
+          identical[part] = next.size()==prev.size() &&
+                            (next.empty() || std::memcmp(next.data(),prev.data(),next.size()*sizeof(VisibleEntry))==0);
+          next.swap(prev);
+          }
+        }
+      }
+#if defined(RGDS_QA)
+    q.parts[lane] = Qa::micros()-startLane;
+#endif
     });
+#if defined(RGDS_QA)
+  for(size_t part=0; part<parts; ++part)
+    q.savedCull += Qa::Us(skipped[part]);
+  static const bool verify = Qa::enabled("check_balance");
+  if(verify && parts!=lanes) {
+    std::vector<uint32_t> reference;
+    for(size_t lane=0; lane<lanes; ++lane) {
+      scan(cuts[lane*stride],cuts[(lane+1)*stride],reference);
+      size_t j = 0;
+      for(size_t part=lane*stride; part<(lane+1)*stride; ++part)
+        for(auto id:visibleClusters[part])
+          if(reference.at(j++)!=id)
+            throw std::logic_error("QA cluster order changed");
+      if(reference.size()!=j)
+        throw std::logic_error("QA missing visible cluster");
+      }
+    }
+#endif
+#if defined(RGDS_QA)
+  q.workers = Qa::micros()-cullStart;
+#endif
+  const bool sameLayout = remember && haveKeys && std::all_of(identical.begin(),identical.end(),[](bool v){ return v; });
+  haveKeys = remember;
+  static const bool checkLayout = Qa::enabled("check_active");
+  const bool reuseLayout = sameLayout && !checkLayout;
+  auto expectedLayout = sameLayout && checkLayout ? payload : decltype(payload){};
+  if(active && !reuseLayout) {
+    for(auto draw:visibleIds)
+      draw->visibleCount = 0;
+    idMask.assign((cmd.size()+63)/64,0);
+    alphaMask.assign(idMask.size(),0);
+    }
+#if defined(RGDS_QA)
+  q.commands = Qa::Us(cmd.size());
+  q.sameLayout = sameLayout;
+#endif
   for(size_t part=0; part<parts; ++part) {
     for(auto i:visibleClusters[part]) {
       const auto& cluster = clusters[i];
-      cmd[cluster.commandId].visibleCount += cluster.meshletCount;
+      if(!reuseLayout)
+        cmd[cluster.commandId].visibleCount += cluster.meshletCount;
+      if(active && !reuseLayout && cluster.meshletCount) {
+        const auto id = cluster.commandId;
+        const auto sort = cmd[id].order;
+        idMask[id/64] |= uint64_t(1)<<(id%64);
+        alphaMask[sort/64] |= uint64_t(1)<<(sort%64);
+        }
+#if defined(RGDS_QA)
+      ++q.visible;
+#endif
+      // Static and movable pieces can share a command and material.
+      const auto type = cmd[cluster.commandId].type;
+      if(onDemand && type!=Landscape && type!=Pfx)
+        owner.showObject(cluster.instanceId);
+      if(type==Animated) {
+#if defined(RGDS_QA)
+        q.actors += cluster.meshletCount;
+#endif
+        if(skin)
+          owner.showPose(cluster.instanceId);
+        }
       }
     }
 
+  size_t entries = visibleIds.size();
+  const auto at = [&](size_t j) -> DrawCmd& { return active ? *visibleIds[j] : cmd[j]; };
+  const auto rebuildLayout = [&] {
   maxPayload = 0;
-  for(auto& draw : cmd) {
+  if(active) {
+    visibleIds.clear();
+    visibleOrder.clear();
+    for(size_t i=0; i<idMask.size(); ++i) {
+      for(auto m=idMask[i]; m; m &= m-1)
+        visibleIds.push_back(&cmd[i*64+size_t(std::countr_zero(m))]);
+      for(auto m=alphaMask[i]; m; m &= m-1)
+        visibleOrder.push_back(ord[i*64+size_t(std::countr_zero(m))]);
+      }
+    static const bool check = Qa::enabled("check_active");
+    if(check) {
+      size_t j = 0, k = 0;
+      for(auto& draw:cmd)
+        if(draw.visibleCount && &draw!=visibleIds.at(j++))
+          throw std::logic_error("QA payload order changed");
+      for(auto draw:ord)
+        if(draw->visibleCount && draw!=visibleOrder.at(k++))
+          throw std::logic_error("QA alpha order changed");
+      if(j!=visibleIds.size() || k!=visibleOrder.size())
+        throw std::logic_error("QA visible commands missed");
+      }
+    }
+  entries = active ? visibleIds.size() : cmd.size();
+  for(size_t j=0; j<entries; ++j) {
+    auto& draw = at(j);
     draw.firstPayload = uint32_t(maxPayload);
     maxPayload += draw.visibleCount;
     draw.visibleCount = 0;
     }
   payload.resize(maxPayload);
+#if defined(RGDS_QA)
+  if(q.mode==Qa::Mode::Lod)
+    reduced.resize(clusters.size());
+#endif
   for(size_t part=0; part<parts; ++part)
   for(auto i : visibleClusters[part]) {
     const auto& cluster = clusters[i];
     auto& draw = cmd[cluster.commandId];
+    uint32_t level = 0;
+#if defined(RGDS_QA)
+    if(regional && draw.region==16 && (draw.type==Static || draw.type==Landscape)) {
+      // Each static batch stays in its first 32 m cell. Hash collisions only
+      // cause extra rebuilds. Dynamic batches always use their own region.
+      const auto x = int32_t(std::floor(cluster.pos.x/3200.f));
+      const auto z = int32_t(std::floor(cluster.pos.z/3200.f));
+      draw.region = uint8_t((x & 3) + 4*(z & 3));
+      }
+    if(q.mode==Qa::Mode::Lod && draw.type==Animated) {
+      const auto& c = cluster.pos;
+      const Vec3 hero  = {float(q.x), float(q.y), float(q.z)};
+      const Vec3 focus = {q.focus[0], q.focus[1], q.focus[2]};
+      float x, y, z, w;
+      frustum.mat.project(c.x, c.y, c.z, 1.f, x, y, z, w);
+      const float extent = std::abs(scene.proj[1][1])*float(frustum.height)*cluster.r;
+      const float limit = reduced[i] ? 140.f : 112.f;
+      reduced[i] = uint8_t((c-hero).quadLength()>1300.f*1300.f &&
+                           (!q.hasFocus || (c-focus).quadLength()>350.f*350.f) &&
+                           w>cluster.r && extent<limit*(w-cluster.r));
+      level = reduced[i];
+      q.lod += level*cluster.meshletCount;
+      }
+#endif
     for(uint32_t m=0; m<cluster.meshletCount; ++m) {
       payload[draw.firstPayload + draw.visibleCount] = {
-        cluster.instanceId, cluster.firstMeshlet+m, cluster.bucketId, 0
+        cluster.instanceId, cluster.firstMeshlet+m, cluster.bucketId, level
         };
       ++draw.visibleCount;
       }
     }
+    };
+  if(!reuseLayout)
+    rebuildLayout();
+  if(sameLayout && checkLayout && expectedLayout!=payload)
+    throw std::logic_error("QA visible payload changed");
+#if defined(RGDS_QA)
+  const auto indexStart = Qa::micros();
+  q.visibility = indexStart-cullStart;
+  q.meshlets = Qa::Us(maxPayload);
+#endif
   if(payload.empty())
     return;
   // Both buffers and the ranges are owned by the completed frame slot.
   // Instance transforms update separately and do not affect the indices.
-  if(payload==lastPayload[fId])
+  if(payload==lastPayload[fId]) {
+    q.hit = 1;
     return;
-  lastPayload[fId] = payload;
+    }
   // A turn can reveal more meshes on every frame. Grow in steps so we
   // don't allocate a Vulkan buffer for each small increase in visibility.
   const size_t capacity = std::bit_ceil(payload.size());
-  if(indices.size()<capacity*PackedMesh::MaxInd)
-    indices.resize(capacity*PackedMesh::MaxInd);
+  auto& indexBuffer = frameIndices[fId];
   uint32_t written = 0;
-  for(auto& draw:cmd) {
-    if(draw.visibleCount==0)
-      continue;
+  static_assert(PackedMesh::MaxInd==Qa::IndexUpload::maxInd);
+  bool schedule = false;
+  const auto append = [&](DrawCmd& draw, uint32_t first = 0, uint32_t* ends = nullptr, uint32_t kept = 0) {
     const auto& bucket = materials[draw.bucketId];
     const auto& src = bucket.staticMesh!=nullptr ? bucket.staticMesh->meshletIndices : bucket.animMesh->meshletIndices;
     auto& range = draw.ranges[fId];
     range.offset = written;
-    for(uint32_t i=0; i<draw.visibleCount; ++i) {
+    const bool borrowed = schedule && indexUpload.borrow(src);
+    for(uint32_t i=first; i<draw.visibleCount; ++i) {
       const uint32_t meshlet = payload[draw.firstPayload+i][1];
       const auto* data = src.data()+meshlet*(PackedMesh::MaxInd+1);
-      const uint32_t count = data[PackedMesh::MaxInd];
+#if defined(RGDS_QA)
+      if(payload[draw.firstPayload+i][3]!=0 && bucket.animMesh!=nullptr && !bucket.animMesh->coarse.empty())
+        data = bucket.animMesh->coarse.data()+meshlet*(PackedMesh::MaxInd+1);
+#endif
+      const uint32_t count = borrowed ? src.count(meshlet) : data[PackedMesh::MaxInd];
       const uint32_t base = i*PackedMesh::MaxVert;
+      if(schedule) {
+        indexUpload.add(data,base,count);
+        written += count;
+        if(ends)
+          ends[i] = kept+written;
+        continue;
+        }
       auto* dst = indices.data()+written;
       uint32_t j = 0;
 #if defined(__aarch64__)
@@ -452,21 +841,200 @@ void DrawCommands::prepareMainView(uint8_t fId) {
         dst[j] = base+data[j];
 #endif
       written += count;
+      if(ends)
+        ends[i] = kept+written;
       }
     range.count = written-range.offset;
+    };
+  static const bool partial = Qa::enabled("partial");
+  if(partial) {
+    // Indices within each draw are relative to its first payload. A
+    // different draw gaining a meshlet need not invalidate this range.
+    const auto& old = lastPayload[fId];
+    auto& cursor = nextIndex[fId];
+    uint32_t extra = 0;
+    if(active) {
+      // An absent draw must not compare against a slot in a later payload.
+      // The previous list follows lastPayload, including whole-frame hits.
+      for(auto d:prior[fId])
+        if(d->visibleCount==0)
+          d->ranges[fId].meshlets = 0;
+      prior[fId] = visibleIds;
+      }
+    for(size_t j=0; j<entries; ++j) {
+      auto& draw = at(j);
+      const auto& prev = draw.ranges[fId];
+      if(draw.visibleCount>prev.capacity)
+        extra += std::bit_ceil(draw.visibleCount);
+      }
+    const auto slots = indexBuffer.size()/PackedMesh::MaxInd;
+    if(old.empty() || cursor+extra>slots) {
+      // Repack only the visible commands when the per-frame arena fills.
+      cursor = 0;
+      uint32_t needed = 0;
+      for(auto& draw:cmd) {
+        draw.ranges[fId] = {};
+        if(draw.visibleCount)
+          needed += std::bit_ceil(draw.visibleCount);
+        }
+      if(needed>slots) {
+        const size_t size = std::bit_ceil(needed+needed/2)*PackedMesh::MaxInd;
+        indexBuffer = Resources::device().ibo<uint32_t>(BufferHeap::Upload,nullptr,size);
+        }
+      }
+    static const bool upload = Qa::enabled("upload");
+    if(upload) {
+      indexUpload.begin();
+      schedule = true;
+      }
+    static const bool prefix = Qa::enabled("prefix");
+    auto& ends = indexEnds[fId];
+    if(prefix)
+      ends.resize(indexBuffer.size()/PackedMesh::MaxInd);
+    uint32_t uploaded = 0;
+    for(size_t j=0; j<entries; ++j) {
+      auto& draw = at(j);
+      auto& prev = draw.ranges[fId];
+      const uint32_t count = draw.visibleCount;
+      const auto start = payload.begin()+draw.firstPayload;
+      const bool changed = count>0 && (prev.meshlets!=count || !std::equal(start,start+count,old.begin()+prev.first));
+      uint32_t keep = 0;
+      if(prefix && changed && count<=prev.capacity) {
+        // An index depends on the selected geometry and the meshlet's
+        // position in this draw. Instance transforms live in the payload.
+        const auto same = std::min(count,prev.meshlets);
+        for(; keep<same; ++keep) {
+          const auto& before = old[prev.first+keep];
+          const auto& after  = start[keep];
+          if(before[1]!=after[1] || before[2]!=after[2] || before[3]!=after[3])
+            break;
+          }
+        }
+      prev.first = draw.firstPayload;
+      prev.meshlets = count;
+      if(!changed)
+        continue;
+      if(prev.capacity<count) {
+        prev.capacity = std::bit_ceil(count);
+        prev.offset = cursor*PackedMesh::MaxInd;
+        cursor += prev.capacity;
+        }
+      const auto offset = prev.offset;
+      auto* map = prefix ? ends.data()+offset/PackedMesh::MaxInd : nullptr;
+      const auto kept = keep ? map[keep-1] : 0u;
+      if(indices.size()<count*PackedMesh::MaxInd)
+        indices.resize(prev.capacity*PackedMesh::MaxInd);
+      written = 0;
+      append(draw,keep,map,kept);
+      prev.count += kept;
+      prev.offset = offset;
+      if(written && schedule)
+        indexUpload.finish(offset+kept);
+      else if(written)
+        indexBuffer.update(indices.data(),size_t(offset+kept)*sizeof(uint32_t),written*sizeof(uint32_t));
+      uploaded += written;
+      }
+    if(schedule) {
+      indexUpload.start(fId,indexBuffer);
+      schedule = false;
+      }
+    static const bool check = Qa::enabled("check_partial");
+    if(check) {
+      indexUpload.join();
+      std::vector<uint32_t> actual(indexBuffer.size());
+      Resources::device().readBytes(indexBuffer,actual.data(),actual.size()*sizeof(uint32_t));
+      for(auto& draw:cmd) {
+        if(draw.visibleCount==0)
+          continue;
+        const auto saved = draw.ranges[fId];
+        written = 0;
+        append(draw);
+        draw.ranges[fId] = saved;
+        if(saved.count!=written || size_t(saved.offset)+written>actual.size() ||
+           !std::equal(indices.begin(),indices.begin()+written,actual.begin()+saved.offset))
+          throw std::logic_error("QA index cache diverged");
+        }
+      }
+    written = uploaded;
+    } else
+  if(regional) {
+    const auto& old = lastPayload[fId];
+    auto& cells = regions[fId];
+    for(auto& cell:cells) {
+      cell.commands.clear();
+      cell.dirty = old.empty();
+      cell.needed = 0;
+      }
+    for(auto& draw:cmd) {
+      auto& cell = cells[draw.region];
+      auto& prev = draw.ranges[fId];
+      if(draw.visibleCount!=0) {
+        cell.commands.push_back(&draw);
+        cell.needed += draw.visibleCount;
+        if(!cell.dirty && (prev.meshlets!=draw.visibleCount ||
+                           !std::equal(payload.begin()+draw.firstPayload,
+                                       payload.begin()+draw.firstPayload+draw.visibleCount, old.begin()+prev.first)))
+          cell.dirty = true;
+        }
+      prev.first = draw.firstPayload;
+      prev.meshlets = draw.visibleCount;
+      }
+    bool grow = false;
+    for(auto& cell:cells)
+      grow |= cell.needed>cell.capacity;
+    if(grow) {
+      uint32_t total = 0;
+      for(auto& cell:cells) {
+        cell.capacity = std::bit_ceil(cell.needed+16u);
+        cell.offset = total;
+        total += cell.capacity*PackedMesh::MaxInd;
+        cell.dirty = true;
+        }
+      if(indexBuffer.size()<total)
+        indexBuffer = Resources::device().ibo<uint32_t>(BufferHeap::Upload,nullptr,std::bit_ceil(total));
+      }
+    uint32_t uploaded = 0;
+    for(auto& cell:cells) {
+      if(!cell.dirty || !cell.needed)
+        continue;
+      written = 0;
+      if(indices.size()<cell.needed*PackedMesh::MaxInd)
+        indices.resize(cell.capacity*PackedMesh::MaxInd);
+      for(auto draw:cell.commands) {
+        append(*draw);
+        draw->ranges[fId].offset += cell.offset;
+        }
+      if(written)
+        indexBuffer.update(indices.data(),cell.offset*sizeof(uint32_t),written*sizeof(uint32_t));
+      uploaded += written;
+      }
+    written = uploaded;
+    } else {
+    if(indices.size()<capacity*PackedMesh::MaxInd)
+      indices.resize(capacity*PackedMesh::MaxInd);
+    for(auto& draw:cmd)
+      if(draw.visibleCount)
+        append(draw);
+    if(indexBuffer.size()<written)
+      indexBuffer = Resources::device().ibo(BufferHeap::Upload, indices);
+    else
+      indexBuffer.update(indices.data(),0,written*sizeof(uint32_t));
     }
-  auto& indexBuffer = frameIndices[fId];
-  if(indexBuffer.size()<written)
-    indexBuffer = Resources::device().ibo(BufferHeap::Upload, indices);
-  else
-    indexBuffer.update(indices.data(),0,written*sizeof(uint32_t));
+  lastPayload[fId] = payload;
   auto& buffer = framePayload[fId];
   if(buffer.byteSize()<payload.size()*sizeof(payload[0]))
     buffer = Resources::device().ssbo(BufferHeap::Upload, Uninitialized, capacity*sizeof(payload[0]));
   buffer.update(payload);
+#if defined(RGDS_QA)
+  q.index = Qa::micros()-indexStart;
+  q.rebuilt = Qa::Us(written*sizeof(uint32_t) + payload.size()*sizeof(payload[0]));
+#endif
   }
 
 bool DrawCommands::hasVisible(Material::AlphaFunc alpha) const {
+  static const bool active = Qa::enabled("active");
+  if(active && !cmdDurtyBit)
+    return std::any_of(visibleOrder.begin(),visibleOrder.end(),[alpha](const DrawCmd* d) { return d->alpha==alpha; });
   return std::any_of(cmd.begin(),cmd.end(),[alpha](const DrawCmd& draw) {
     return draw.alpha==alpha && draw.visibleCount>0;
     });
@@ -725,15 +1293,159 @@ void DrawCommands::drawHiZ(Tempest::Encoder<Tempest::CommandBuffer>& cmd) {
   }
 
 void DrawCommands::drawCommon(Tempest::Encoder<Tempest::CommandBuffer>& cmd, SceneGlobals::VisCamera viewId, Material::AlphaFunc func) {
+#if defined(RGDS)
+  static const bool active = Qa::enabled("active");
+  const auto& draws = active && viewId==SceneGlobals::V_Main ? visibleOrder : ord;
+#else
   struct Push { uint32_t firstMeshlet; uint32_t meshletCount; } push = {};
-
-  auto b = std::lower_bound(ord.begin(), ord.end(), func, [](const DrawCmd* l, Material::AlphaFunc f){
+  const auto& draws = ord;
+#endif
+  auto b = std::lower_bound(draws.begin(), draws.end(), func, [](const DrawCmd* l, Material::AlphaFunc f){
     return l->alpha < f;
     });
-  auto e = std::upper_bound(ord.begin(), ord.end(), func, [](Material::AlphaFunc f, const DrawCmd* r){
+  auto e = std::upper_bound(draws.begin(), draws.end(), func, [](Material::AlphaFunc f, const DrawCmd* r){
     return f < r->alpha;
     });
 
+#if defined(RGDS)
+  drawRange(cmd,viewId,{b,e},Qa::current);
+  }
+
+bool DrawCommands::reuseSections(Tempest::Encoder<Tempest::CommandBuffer>& encoder) {
+  // Only base mode can reach this path. Commands are append-only, so an
+  // owner and a command index identify all pipeline variants and sampler
+  // settings. Check every live resource and push constant each frame.
+  static std::atomic<uint64_t> next{1};
+  if(sectionOwner==0)
+    sectionOwner = next.fetch_add(1,std::memory_order_relaxed);
+#if defined(RGDS_QA)
+  static const bool rows = Qa::enabled("rows");
+#endif
+  auto& key = sectionKey;
+  key.clear();
+  key.reserve(8+opaqueDraws.size()*7);
+  key.push_back(sectionOwner);
+  key.push_back(encoder.resourceId(scene.uboGlobal[SceneGlobals::V_Main]));
+  key.push_back(encoder.resourceId(framePayload[frameId]));
+  key.push_back(encoder.resourceId(frameIndices[frameId]));
+  key.push_back(encoder.resourceId(owner.instanceSsbo()));
+  key.push_back(encoder.resourceId(buckets.ssbo()));
+  key.push_back(opaqueDraws.size());
+  for(auto d:opaqueDraws) {
+    if(!d->pMain || d->isBindless() || d->isSceneInfoRequired() || d->isShadowmapRequired())
+      return encoder.retainSections({});
+    const auto& bx = buckets.buckets()[d->bucketId];
+    const auto& range = d->ranges[frameId];
+    key.push_back(uint64_t(d-cmd.data()));
+    key.push_back((uint64_t(d->firstPayload)<<32)|d->maxPayload);
+    key.push_back((uint64_t(range.offset)<<32)|range.count);
+    key.push_back(bx.staticMesh ? encoder.resourceId(bx.staticMesh->vbo) : encoder.resourceId(bx.animMesh->vbo));
+    if(bx.mat.hasFrameAnimation()) {
+      const size_t frame = size_t(scene.tickCount/bx.mat.texAniFPSInv);
+      key.push_back(encoder.resourceId(*bx.mat.frames[frame%bx.mat.frames.size()]));
+      } else {
+      key.push_back(encoder.resourceId(*bx.mat.tex));
+      }
+    if(d->type==Morph && bx.staticMesh) {
+      key.push_back(encoder.resourceId(*bx.staticMesh->morph.index));
+      key.push_back(encoder.resourceId(*bx.staticMesh->morph.samples));
+      }
+    }
+  if(!encoder.retainSections(key))
+    return false;
+
+#if defined(RGDS_QA)
+  auto& q = Qa::current;
+  ++q.retained;
+  for(auto d:opaqueDraws) {
+    const auto count = d->ranges[frameId].count/3;
+    ++q.batches;
+    q.triangles += count;
+    if(rows && d->pRows)
+      q.vectorFetch += d->visibleCount;
+    static const bool early = Qa::enabled("early");
+    if(early && d->pEarly)
+      q.earlyTris += count;
+    if(d->qaOpaque)
+      q.texelTris += count;
+    if(d->alpha==Material::AlphaTest)
+      q.alphaTris += count;
+    }
+#endif
+  return true;
+  }
+
+void DrawCommands::drawSections(Tempest::Encoder<Tempest::CommandBuffer>& cmd) {
+  static const bool trio = Qa::enabled("trio");
+  auto& frame = Qa::current;
+  const bool three = cmd.sectionCount()==3;
+  const bool retain = three && (!trio || frame.hit!=0);
+  // On a rebuild the upload worker can use the fourth CPU. Record three
+  // fresh contiguous lists. Particles are appended to the last one.
+  if(three && !retain)
+    cmd.retainSections({});
+  const size_t n = retain ? 2 : cmd.sectionCount();
+#if defined(RGDS_QA)
+  frame.sections = Qa::Us(n);
+#endif
+  // Split contiguous ranges of the original alpha order. In particular, a
+  // later alpha-tested object can never execute before an earlier solid.
+  static const bool active = Qa::enabled("active");
+  const auto& sorted = active ? visibleOrder : ord;
+  opaqueDraws.clear();
+  for(auto* d:sorted) {
+    if(d->alpha>Material::AlphaTest)
+      break;
+    if(d->visibleCount)
+      opaqueDraws.push_back(d);
+    }
+  if(retain && reuseSections(cmd))
+    return;
+  const std::span<DrawCmd* const> all(opaqueDraws);
+#if defined(RGDS_QA)
+  std::array<Qa::Frame,4> counters;
+#endif
+  Workers::parallelTasks(n,[&](size_t i) {
+    auto encoder = cmd.section(i);
+#if defined(RGDS_QA)
+    auto& lane = counters[i];
+    lane.mode = frame.mode;
+    lane.waterCull = frame.waterCull;
+    const auto saved = Qa::sets;
+    Qa::sets = {};
+#else
+    auto& lane = frame;
+#endif
+    const auto start = i*all.size()/n;
+    const auto end   = (i+1)*all.size()/n;
+    drawRange(encoder,SceneGlobals::V_Main,all.subspan(start,end-start),lane);
+#if defined(RGDS_QA)
+    lane.descriptors = Qa::sets;
+    Qa::sets = saved;
+#endif
+    });
+#if defined(RGDS_QA)
+  for(size_t i=0; i<n; ++i) {
+    const auto& lane = counters[i];
+    frame.batches     += lane.batches;
+    frame.triangles   += lane.triangles;
+    frame.vectorFetch += lane.vectorFetch;
+    frame.texelTris   += lane.texelTris;
+    frame.earlyTris   += lane.earlyTris;
+    frame.alphaTris   += lane.alphaTris;
+    Qa::sets.total    += lane.descriptors.total;
+    Qa::sets.hit      += lane.descriptors.hit;
+    Qa::sets.saved    += lane.descriptors.saved;
+    }
+#endif
+  }
+
+void DrawCommands::drawRange(Tempest::Encoder<Tempest::CommandBuffer>& cmd, SceneGlobals::VisCamera viewId,
+                             std::span<DrawCmd* const> draws, Qa::Frame& q) {
+  struct Push { uint32_t firstMeshlet; uint32_t meshletCount; } push = {};
+  for(auto* draw:draws) {
+    auto& cx = *draw;
+#else
 #ifndef RGDS
   auto& view = views[viewId];
 #endif
@@ -741,6 +1453,7 @@ void DrawCommands::drawCommon(Tempest::Encoder<Tempest::CommandBuffer>& cmd, Sce
     auto& cx = **i;
     if(cx.alpha!=func)
       continue;
+#endif
 
 #ifdef RGDS
     if(cx.visibleCount==0)
@@ -767,6 +1480,53 @@ void DrawCommands::drawCommon(Tempest::Encoder<Tempest::CommandBuffer>& cmd, Sce
     if(pso==nullptr)
       continue;
 
+#if defined(RGDS)
+#if defined(RGDS_QA)
+    if(q.mode==Qa::Mode::NoActors && cx.type==Animated)
+      continue;
+    if(q.mode==Qa::Mode::NoStatic && (cx.type==Static || cx.type==Landscape))
+      continue;
+#endif
+    static const bool plain = Qa::enabled("plain");
+    if((plain || q.mode==Qa::Mode::Plain) && cx.pPlain && viewId==SceneGlobals::V_Main)
+      pso = cx.pPlain;
+#if defined(RGDS_QA)
+    if(q.mode==Qa::Mode::Simple && cx.pSimple && viewId==SceneGlobals::V_Main)
+      pso = cx.pSimple;
+#endif
+    if(q.waterCull==Qa::WaterCull::Shift && cx.pShift)
+      pso = cx.pShift;
+    if(q.waterCull==Qa::WaterCull::Clip && cx.pClip)
+      pso = cx.pClip;
+    if(q.waterCull==Qa::WaterCull::Depth && cx.pEdge)
+      pso = cx.pEdge;
+    if(viewId==SceneGlobals::V_Main && (pso==cx.pMain || pso==cx.pPlain)) {
+      static const bool rows = Qa::enabled("rows");
+      if((q.mode==Qa::Mode::Rows || rows) && cx.pRows) {
+#if defined(RGDS_QA)
+        q.vectorFetch += cx.visibleCount;
+#endif
+        pso = pso==cx.pPlain ? cx.pRowsPlain : cx.pRows;
+        }
+      }
+    static const bool early = Qa::enabled("early");
+    if((early || q.mode==Qa::Mode::Early) && cx.pEarly) {
+      if(pso==cx.pPlain)
+        pso = cx.pEarly;
+      else if(cx.pEarlyRows && pso==cx.pRowsPlain)
+        pso = cx.pEarlyRows;
+      }
+#if defined(RGDS_QA)
+    if(pso==cx.pEarly || pso==cx.pEarlyRows)
+      q.earlyTris += cx.ranges[frameId].count/3;
+    if(cx.qaOpaque)
+      q.texelTris += cx.ranges[frameId].count/3;
+    if(cx.alpha==Material::AlphaTest)
+      q.alphaTris += cx.ranges[frameId].count/3;
+    ++q.batches;
+    q.triangles += cx.ranges[frameId].count/3;
+#endif
+#endif
     push.firstMeshlet = cx.firstPayload;
     push.meshletCount = cx.maxPayload;
 

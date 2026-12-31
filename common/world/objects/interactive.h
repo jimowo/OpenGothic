@@ -37,6 +37,24 @@ class Interactive : public Vob {
     void                resetPositionToTA(int32_t state);
     void                updateAnimation(uint64_t dt);
     void                tick(uint64_t dt);
+#if defined(RGDS)
+    void trackTick(uint8_t& active) { tickFlag = &active; }
+    void trackAnimation(std::vector<Pose*>& poses) {
+      poses.emplace_back(nullptr);
+      poseList = &poses;
+      poseIndex = poses.size()-1;
+      }
+    void parkAnimation(Pose& pose) {
+      if(poseList)
+        (*poseList)[poseIndex] = &pose;
+      }
+    bool canSleep() const;
+    void prefetchTick() const {
+      __builtin_prefetch(&state);
+      __builtin_prefetch(&attPos);
+      __builtin_prefetch(&visual);
+      }
+#endif
     void                onKeyInput(KeyCodec::Action act);
 
     std::string_view    tag() const;
@@ -172,6 +190,17 @@ class Interactive : public Vob {
 
     uint64_t            waitAnim      = 0;
     bool                animChanged   = false;
+#if defined(RGDS)
+    uint8_t* tickFlag = nullptr;
+    std::vector<Pose*>* poseList = nullptr;
+    size_t poseIndex = 0;
+    void wake() {
+      if(tickFlag)
+        *tickFlag = 1;
+      if(poseList)
+        (*poseList)[poseIndex] = nullptr;
+      }
+#endif
 
     std::vector<Pos>    attPos;
     ObjVisual           visual;

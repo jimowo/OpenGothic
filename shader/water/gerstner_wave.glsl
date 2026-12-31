@@ -32,6 +32,7 @@ float gerWave(inout Wave w, vec2 d, float amplitude, vec2 pos, float speed, floa
   float x = dot(d, pos) * frequency + scene.tickCount32*0.001*speed;
   float a = amplitude;
 
+#if !defined(QA_SHIFT)
   w.binormal += vec3(
         -d.x * d.y * (a * sin(x)),
                d.y * (a * cos(x)),
@@ -42,6 +43,7 @@ float gerWave(inout Wave w, vec2 d, float amplitude, vec2 pos, float speed, floa
         +d.x *       (a * cos(x)),
         -d.x * d.y * (a * sin(x))
         ) * frequency;
+#endif
   w.offset += vec3(d.x * (a * cos(x)),
                          (a * sin(x)),
                    d.y * (a * cos(x)));

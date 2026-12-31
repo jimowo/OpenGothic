@@ -30,6 +30,17 @@ class DrawClusters {
     Cluster& operator[](size_t i) { return clusters[i]; }
     size_t   size() const { return clusters.size(); }
     void     markClusters(size_t id, size_t count = 1);
+#if defined(RGDS)
+    // The CPU path never commits the GPU cluster buffer. Take the writes
+    // once per view, after animation tasks have joined.
+    void takeChanged(std::vector<uint32_t>& out) {
+      out.assign(clustersDurty.size(),0);
+      out.swap(clustersDurty);
+      }
+    size_t splitAfter(size_t i) const {
+      return std::max(i,size_t(groupEnd[i]));
+      }
+#endif
 
     uint32_t alloc(const PackedMesh::Cluster* cluster, size_t firstMeshlet, size_t meshletCount, uint16_t bucketId, uint16_t commandId, bool group=false);
     uint32_t alloc(const Bucket&  bucket,  size_t firstMeshlet, size_t meshletCount, uint16_t bucketId, uint16_t commandId);
@@ -60,6 +71,9 @@ class DrawClusters {
     size_t                         implAlloc(size_t count);
 
     std::vector<Cluster>           clusters;
+#if defined(RGDS)
+    std::vector<uint32_t>          groupEnd;
+#endif
     std::vector<Range>             freeList;
     Tempest::StorageBuffer         clustersGpu;
     std::vector<uint32_t>          clustersDurty;

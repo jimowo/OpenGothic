@@ -23,8 +23,12 @@
 #include <thread>
 #ifdef RGDS
 #include <chrono>
+#if defined(RGDS_QA)
 #include <condition_variable>
 #include <mutex>
+#else
+#include "rgds_profile.h"
+#endif
 #endif
 
 #include "world/world.h"
@@ -128,14 +132,18 @@ class MainWindow : public Tempest::Window {
       Clock::time_point started, logicEnd, animEnd, encoded, submitted, waited, copied;
       };
     void updateAssistant();
-    void presentFrames();
     void presentFrame(bool overlap);
+    Frame pending = {};
+#if defined(RGDS_QA)
+    void presentFrames();
     Clock::duration cpuTime{};
     std::thread presenter;
     std::mutex presentMutex;
     std::condition_variable presentWake;
-    Frame pending = {};
     bool busy = false, stopping = false;
+#else
+    Rgds::Qa::Frame submittedFrames[Resources::MaxFramesInFlight];
+#endif
     bool frameReady[Resources::MaxFramesInFlight] = {};
     Clock::time_point nextFrame;
     std::vector<uint32_t>  pixels;

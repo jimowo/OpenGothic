@@ -1,4 +1,8 @@
 #include "pfxobjects.h"
+#if defined(RGDS)
+#include "qa.h"
+#include "utils/workers.h"
+#endif
 
 #include <Tempest/Log>
 #include <cstring>
@@ -42,8 +46,34 @@ void PfxObjects::tick(uint64_t ticks) {
   for(auto& i:bucket)
     i.tick(dt,viewerPos);
 
-  for(auto& i:bucket)
-    i.buildSsbo();
+#if defined(RGDS)
+  // Randomness and emitter ticks stay serial. Each build reads its own
+  // simulated particles and writes only that bucket's two CPU arrays.
+#if defined(RGDS_QA)
+  const auto start = Rgds::Qa::micros();
+#endif
+  static const bool parallel = Rgds::Qa::enabled("particles");
+  if(parallel && bucket.size()>=4) {
+    std::vector<PfxBucket*> jobs;
+    jobs.reserve(bucket.size());
+    for(auto& i:bucket)
+      jobs.push_back(&i);
+    std::atomic<size_t> next{0};
+    Workers::parallelTasks(4,[&](size_t) {
+      for(;;) {
+        size_t i = next.fetch_add(1,std::memory_order_relaxed);
+        if(i>=jobs.size())
+          return;
+        jobs[i]->buildSsbo();
+        }
+      });
+    } else
+#endif
+    for(auto& i:bucket)
+      i.buildSsbo();
+#if defined(RGDS_QA)
+  Rgds::Qa::current.particles = Rgds::Qa::micros()-start;
+#endif
 
   lastUpdate = ticks;
   }

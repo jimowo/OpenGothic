@@ -66,6 +66,10 @@ class VisualObjects final {
     InstanceStorage::Id alloc(size_t size);
     bool                realloc(InstanceStorage::Id& id, size_t size);
     auto                instanceSsbo() const -> const Tempest::StorageBuffer&;
+#if defined(RGDS)
+    void                showPose(uint32_t object) { instanceMem.showPose(object); }
+    void                showObject(uint32_t object) { instanceMem.showObject(object); }
+#endif
 
     const DrawClusters& clusters()     const { return clustersMem; }
     const DrawCommands& drawCommands() const { return drawCmd; }
@@ -83,6 +87,7 @@ class VisualObjects final {
     void drawWater      (Tempest::Encoder<Tempest::CommandBuffer>& cmd);
     void drawGBuffer    (Tempest::Encoder<Tempest::CommandBuffer>& cmd);
 #ifdef RGDS
+    void prefetchDepth(uint8_t fId) { drawCmd.prefetchDepth(fId); }
     void captureDepth(Tempest::Encoder<Tempest::CommandBuffer>& cmd) { drawCmd.captureDepth(cmd); }
 #endif
     void drawShadow     (Tempest::Encoder<Tempest::CommandBuffer>& cmd, int layer);

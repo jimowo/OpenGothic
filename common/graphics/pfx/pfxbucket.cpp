@@ -1,4 +1,8 @@
 #include "pfxbucket.h"
+#if defined(RGDS_QA)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 
 #include <cassert>
 

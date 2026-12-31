@@ -1,4 +1,11 @@
 #include "pose.h"
+#if defined(RGDS)
+#include "qa.h"
+
+#include <array>
+#include <atomic>
+#include <cstring>
+#endif
 
 #include <Tempest/Log>
 
@@ -14,6 +21,10 @@
 using namespace Tempest;
 
 Pose::Pose() {
+#if defined(RGDS)
+  static std::atomic<uint64_t> next{1};
+  palette = next.fetch_add(1, std::memory_order_relaxed);
+#endif
   lay.reserve(4);
   }
 
@@ -68,6 +79,9 @@ void Pose::save(Serialize &fout) {
   }
 
 void Pose::load(Serialize &fin, const AnimationSolver& solver) {
+#if defined(RGDS)
+  settled = false;
+#endif
   std::string name;
   uint8_t     sz = uint8_t(lay.size());
 
@@ -107,9 +121,15 @@ void Pose::load(Serialize &fin, const AnimationSolver& solver) {
     fin.read(i);
   for(auto& i:tr)
     fin.read(i);
+#if defined(RGDS)
+  ++version;
+#endif
   }
 
 void Pose::setFlags(Pose::Flags f) {
+#if defined(RGDS)
+  settled = false;
+#endif
   flag         = f;
   needToUpdate = true;
   }
@@ -136,9 +156,15 @@ bool Pose::hasStateFlag(BodyState f) const {
   }
 
 void Pose::setSkeleton(const Skeleton* sk) {
+#if defined(RGDS)
+  settled = false;
+#endif
   if(skeleton==sk)
     return;
   skeleton = sk;
+#if defined(RGDS)
+  ++version;
+#endif
   for(auto& i:tr)
     i.identity();
   if(skeleton!=nullptr) {
@@ -173,6 +199,9 @@ bool Pose::startAnim(const AnimationSolver& solver, const Animation::Sequence *s
       const bool finished  = i.seq->isFinished(tickCount,i.sAnim,combo.len()) && !hasNext && (i.seq->animCls!=Animation::Loop);
       const bool interrupt = force || i.seq->canInterrupt(tickCount,i.sAnim,combo.len());
       if(i.seq==sq && i.comb==comb && !finished) {
+#if defined(RGDS)
+        settled = false;
+#endif
         i.bs = bs;
         return true;
         }
@@ -314,7 +343,62 @@ void Pose::processLayers(AnimationSolver& solver, uint64_t tickCount) {
     }
   }
 
+#if defined(RGDS)
+bool Pose::canReuseMobsi() const {
+  // A single, fully blended frame is only constant when slerp takes
+  // the linear path. Compressed quaternions can fail that condition.
+  if(!needToUpdate || lay.size()!=1 || hasTransitions!=0)
+    return false;
+  const auto& layer = lay[0];
+  const auto& seq   = *layer.seq;
+  const auto& data  = *seq.data;
+  if(layer.comb!=0 || data.numFrames!=1 || data.samples.size()!=data.nodeIndex.size())
+    return false;
+  if(lastUpdate<layer.sAnim || lastUpdate-layer.sAnim<layer.sBlend ||
+     lastUpdate-layer.sAnim-layer.sBlend<std::max(seq.blendIn,seq.blendOut))
+    return false;
+  for(size_t i=0; i<data.nodeIndex.size(); ++i) {
+    const size_t bone = data.nodeIndex[i];
+    if(bone>=numBones || hasSamples[bone]!=S_Valid)
+      return false;
+    const auto& r = data.samples[i].rotation;
+    if(!(r.x*r.x+r.y*r.y+r.z*r.z+r.w*r.w>1.f-std::numeric_limits<float>::epsilon()))
+      return false;
+    }
+  return true;
+  }
+
+bool Pose::updateMobsi(uint64_t tickCount, bool force, bool& reused) {
+  static const bool check = Rgds::Qa::enabled("check_pose");
+  if(!force && settled && lastUpdate<tickCount) {
+    if(check) {
+      const auto oldTr   = std::to_array(tr);
+      const auto oldBase = std::to_array(base);
+      const auto oldPrev = std::to_array(prev);
+      if(!update(tickCount,false) || std::memcmp(oldTr.data(),tr,numBones*sizeof(tr[0]))!=0 ||
+         std::memcmp(oldBase.data(),base,numBones*sizeof(base[0]))!=0 ||
+         std::memcmp(oldPrev.data(),prev,numBones*sizeof(prev[0]))!=0)
+        throw std::logic_error("QA static interactive pose changed");
+      settled = true;
+      }
+    lastUpdate = tickCount;
+    reused = true;
+    return false;
+    }
+  const bool changed = update(tickCount,force);
+  settled = changed && canReuseMobsi();
+  if(settled) {
+    const auto& data = *lay[0].seq->data;
+    silent = data.sfx.empty() && data.pfx.empty();
+    }
+  return changed;
+  }
+#endif
+
 bool Pose::update(uint64_t tickCount, bool force) {
+#if defined(RGDS)
+  settled = false;
+#endif
   if(lay.size()==0) {
     const bool ret = needToUpdate;
     if(needToUpdate || lastUpdate==0)
@@ -388,7 +472,16 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
   const uint64_t blendMax = std::max(s.blendOut,s.blendIn);
   const uint64_t blend    = std::max<uint64_t>(0, now-sBlend);
 
+#if defined(RGDS)
+  static const bool keys = Rgds::Qa::enabled("keys");
+#endif
   for(size_t i=0; i<idSize; ++i) {
+#if defined(RGDS)
+    if(keys && i+6<idSize) {
+      __builtin_prefetch(&sampleA[i+6]);
+      __builtin_prefetch(&sampleB[i+6]);
+      }
+#endif
     size_t idx = d.nodeIndex[i];
     if(idx>=numBones)
       continue;
@@ -429,6 +522,9 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
 void Pose::mkSkeleton(const Tempest::Matrix4x4& mt) {
   if(skeleton==nullptr)
     return;
+#if defined(RGDS)
+  ++version;
+#endif
   Matrix4x4 m = mt;
   m.translate(mkBaseTranslation());
   if(skeleton->ordered)
@@ -524,6 +620,9 @@ void Pose::addLayer(const Animation::Sequence *seq, BodyState bs, uint8_t comb, 
   }
 
 void Pose::onAddLayer(const Pose::Layer& l) {
+#if defined(RGDS)
+  settled = false;
+#endif
   if(hasLayerEvents(l))
     hasEvents++;
   if(l.seq->isFly())
@@ -534,6 +633,9 @@ void Pose::onAddLayer(const Pose::Layer& l) {
   }
 
 void Pose::onRemoveLayer(const Pose::Layer &l) {
+#if defined(RGDS)
+  settled = false;
+#endif
   if(l.seq==rotation)
     rotation=nullptr;
   if(hasLayerEvents(l))
@@ -591,8 +693,15 @@ bool Pose::processEvents(uint64_t &barrier, uint64_t now, Animation::EvCount &ev
   }
 
 void Pose::setObjectMatrix(const Tempest::Matrix4x4& obj, bool sync) {
+#if defined(RGDS)
+  if(sync)
+    settled = false;
+#endif
   if(pos==obj)
     return;
+#if defined(RGDS)
+  settled = false;
+#endif
   pos = obj;
   if(sync)
     mkSkeleton(pos); else
@@ -825,6 +934,9 @@ size_t Pose::findNode(std::string_view b) const {
   }
 
 void Pose::setHeadRotation(float dx, float dz) {
+#if defined(RGDS)
+  settled = false;
+#endif
   headRotX = dx;
   headRotY = dz;
   }

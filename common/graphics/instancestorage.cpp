@@ -1,4 +1,9 @@
 #include "instancestorage.h"
+#if defined(RGDS)
+#include "qa.h"
+#include <cassert>
+namespace Qa = Rgds::Qa;
+#endif
 #include "shaders.h"
 #include "utils/workers.h"
 
@@ -64,6 +69,15 @@ void InstanceStorage::Id::set(const Tempest::Matrix4x4* mat) {
     return;
 #endif
   std::memcpy(data, mat, rgn.asize);
+#if defined(RGDS)
+  // Only skinned mesh palettes use this overload. Keep CPU poses current
+  // even when no primitive references their GPU copy this frame.
+  if(!owner->skins.empty()) {
+    static_assert(sizeof(Matrix4x4)==blockSz);
+    owner->skins[rgn.begin/blockSz].pending = uint32_t(rgn.asize/blockSz);
+    return;
+    }
+#endif
 
   for(size_t i=0; i<rgn.asize; i+=blockSz)
     bitSet(owner->durty, (rgn.begin+i)/blockSz);
@@ -105,6 +119,35 @@ void InstanceStorage::Id::set(const void* data, size_t offset, size_t size) {
   }
 
 
+#if defined(RGDS)
+// A single instance descriptor occupies exactly one storage block. Each
+// animation task owns its descriptor. After culling, the render thread
+// coalesces pending blocks for the current visible set, before commit().
+void InstanceStorage::Id::setObject(const void* data) {
+  assert(owner && rgn.asize==blockSz && rgn.begin%blockSz==0);
+  std::memcpy(owner->dataCpu.data()+rgn.begin,data,blockSz);
+  owner->skins[rgn.begin/blockSz].pending = 1;
+  }
+
+void InstanceStorage::Id::checkPose(const Tempest::Matrix4x4* mat) const {
+  if(owner && std::memcmp(owner->dataCpu.data()+rgn.begin,mat,rgn.asize)!=0)
+    throw std::logic_error("QA invalid palette revision");
+  }
+
+void InstanceStorage::bindPose(uint32_t object, uint32_t pose) {
+  if(!skins.empty())
+    skins[object].pose = pose;
+  }
+
+void InstanceStorage::showPose(uint32_t object) {
+  const auto pose = skins[object].pose;
+  auto&   pending = skins[pose].pending;
+  for(uint32_t i=0; i<pending; ++i)
+    durty[(pose+i)/32] |= 1u<<((pose+i)%32);
+  pending = 0;
+  }
+#endif
+
 InstanceStorage::InstanceStorage() {
   dataCpu.reserve(131072);
   dataCpu.resize(sizeof(Matrix4x4)); // also avoid null-ssbo
@@ -136,6 +179,13 @@ bool InstanceStorage::commit(Encoder<CommandBuffer>& cmd, uint8_t fId) {
     Resources::recycle(std::move(dataGpu));
     dataGpu = device.ssbo(BufferHeap::Device,Tempest::Uninitialized,dataSize);
     dataGpu.update(dataCpu);
+#if defined(RGDS)
+    for(auto& skin:skins)
+      skin.pending = 0;
+#if defined(RGDS_QA)
+    Qa::current.instanceBytes += Qa::Us(dataCpu.size());
+#endif
+#endif
     std::memset(durty.data(), 0, durty.size()*sizeof(uint32_t));
     return true;
     }
@@ -178,6 +228,9 @@ bool InstanceStorage::commit(Encoder<CommandBuffer>& cmd, uint8_t fId) {
     return false;
 
   const size_t headerSize = patchBlock.size()*sizeof(Path);
+#if defined(RGDS_QA)
+  Qa::current.instanceBytes += Qa::Us(headerSize+payloadSize);
+#endif
   patchCpu.resize(headerSize + payloadSize);
   for(auto& i:patchBlock) {
     i.src += uint32_t(headerSize);
@@ -254,6 +307,11 @@ InstanceStorage::Id InstanceStorage::alloc(const size_t size) {
 
   blockCnt = (dataCpu.size()+blockSz-1)/blockSz;
   durty.resize((blockCnt+32-1)/32, 0);
+#if defined(RGDS)
+  static const bool defer = Qa::enabled("skin");
+  if(defer)
+    skins.resize(blockCnt);
+#endif
   return Id(*this,r);
   }
 
@@ -290,6 +348,15 @@ const Tempest::StorageBuffer& InstanceStorage::ssbo() const {
   }
 
 void InstanceStorage::free(const Range& r) {
+#if defined(RGDS)
+  if(!skins.empty() && r.size!=0) {
+    // A later user may reuse the allocation without overwriting every block.
+    const auto first = r.begin/blockSz;
+    for(uint32_t i=0; i<skins[first].pending; ++i)
+      bitSet(durty,first+i);
+    skins[first] = {};
+    }
+#endif
   for(auto& i:rgn) {
     if(i.begin+i.size==r.begin) {
       i.size  += r.size;

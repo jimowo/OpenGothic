@@ -29,6 +29,10 @@
 #include "commandline.h"
 
 #include <dmusic.h>
+#if defined(RGDS_QA)
+#include "qa.h"
+#include <random>
+#endif
 
 std::string_view selectDevice(const Tempest::AbstractGraphicsApi& api) {
   auto d = api.devices();
@@ -116,6 +120,17 @@ int main(int argc,const char** argv) {
         break;
       }
     });
+#if defined(RGDS_QA)
+  // Audio runs in real time. Its random draws must not shift NPC gestures
+  // between two fixed-step replays that have different render times.
+  if(Rgds::Qa::config().stepMs!=0 && !Rgds::Qa::enabled("shared_rng")) {
+    Dm_setRandomNumberGenerator([](void*) -> uint32_t {
+      thread_local std::minstd_rand rng{1};
+      return uint32_t(rng());
+      },nullptr);
+    Tempest::Log::i("QA independent replay audio RNG");
+    }
+#endif
   Dm_setLogger(DmLogLevel_INFO, [](void* ctx, DmLogLevel lvl, char const* msg) {
     switch (lvl) {
       case DmLogLevel_FATAL:

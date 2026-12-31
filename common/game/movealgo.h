@@ -77,6 +77,9 @@ class MoveAlgo final {
     bool    isDive()    const;
 
     auto    state() const { return flags; }
+#if defined(RGDS)
+    void    prefetchState() const { __builtin_prefetch(&flags); }
+#endif
 
     zenkit::MaterialGroup groundMaterial() const;
     auto    groundNormal() const -> Tempest::Vec3;

@@ -1,4 +1,7 @@
 #pragma once
+#if defined(RGDS)
+#include <unordered_set>
+#endif
 
 #include <Tempest/Font>
 #include <Tempest/Texture2d>
@@ -10,6 +13,9 @@
 #include <tuple>
 #include <string_view>
 #include <map>
+#if defined(RGDS)
+#include <vector>
+#endif
 
 #include "graphics/material.h"
 
@@ -97,6 +103,9 @@ class Resources final {
 
     static const Tempest::Texture2d& fallbackTexture();
     static const Tempest::Texture2d& fallbackBlack();
+#if defined(RGDS)
+    static bool                     qaOpaque(const Tempest::Texture2d* tex);
+#endif
     static auto                      fallbackImage() -> const Tempest::StorageImage&;
     static Tempest::Texture2d        loadTextureUncached(std::string_view name, bool forceMips = false);
     static const Tempest::Texture2d* loadTexture(std::string_view name, bool forceMips = false);
@@ -155,7 +164,16 @@ class Resources final {
     static std::string_view          localized(std::string_view text);
 #endif
 
-    static const zenkit::Vfs&        vdfsIndex();
+#if defined(RGDS)
+    struct FileSystem final : zenkit::Vfs {
+      const zenkit::VfsNode* find(std::string_view name) const;
+      void rebuild();
+      std::vector<const zenkit::VfsNode*> directories;
+      };
+#else
+    using FileSystem = zenkit::Vfs;
+#endif
+    static const FileSystem&         vdfsIndex();
 
     static const Tempest::IndexBuffer<uint16_t>&   cubeIbo();
 
@@ -191,7 +209,12 @@ class Resources final {
     void                  detectVdf(std::vector<Archive>& ret, const std::u16string& root);
 
     Tempest::Texture2d*   implLoadTexture(std::string_view cname, bool forceMips);
+#if defined(RGDS)
+    Tempest::Texture2d    implLoadTextureUncached(std::string_view name, bool forceMips, bool* opaque = nullptr);
+    std::unordered_set<const Tempest::Texture2d*> opaqueTextures;
+#else
     Tempest::Texture2d    implLoadTextureUncached(std::string_view name, bool forceMips);
+#endif
     Tempest::Texture2d    implLoadTextureUncached(std::string_view name, zenkit::Read& data, bool forceMips);
     ProtoMesh*            implLoadMesh(std::string_view name);
     std::unique_ptr<ProtoMesh> implLoadMeshMain(std::string name);
@@ -238,7 +261,7 @@ class Resources final {
     std::mutex                        musicSync;
     std::unique_ptr<Dx8::DirectMusic> dxMusic;
     DmLoader*                         dmLoader = nullptr;
-    zenkit::Vfs                       gothicAssets;
+    FileSystem                        gothicAssets;
 
     std::vector<uint8_t>              ddsBuf;
     Tempest::IndexBuffer<uint16_t>    cube;

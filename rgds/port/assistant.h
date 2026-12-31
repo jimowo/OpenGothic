@@ -36,6 +36,7 @@ class Assistant {
     void cancelTouch();
     Action release(int x, int y, uint32_t ms);
     const uint32_t* redraw(uint32_t ms);
+    void blit(uint8_t* framebuffer, size_t pitch) const;
     std::pair<int,std::string> takeChoice();
 
   private:
@@ -56,6 +57,10 @@ class Assistant {
       bool contains(int px,int py) const { return px>=x && py>=y && px<x+w && py<y+h; }
       bool operator==(const Rect&) const = default;
     };
+    static constexpr Rect clockRect{0,94,240,32}, focusRect{240,404,400,40};
+    bool pendingFields=false, changedFields=false;
+    bool fitsClock(std::string_view s) const;
+    void repaintFields();
     enum Control { Shortcut, Tab, Quest, Choice, ReturnList, Previous, Next, Letter,
                    ToggleLanguage, Shift, Space, Erase, Clear, Candidate, More, Less };
     struct Button {

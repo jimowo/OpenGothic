@@ -1,4 +1,10 @@
 #include "worldobjects.h"
+#if defined(RGDS)
+#include "qa.h"
+#include "world/waypoint.h"
+#include <bit>
+namespace Qa = Rgds::Qa;
+#endif
 
 #include "game/serialize.h"
 #include "world/objects/itemtorchburning.h"
@@ -152,10 +158,89 @@ void WorldObjects::save(Serialize &fout) {
   }
 
 void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
+#if defined(RGDS)
+#if defined(RGDS_QA)
+  const auto npcStart = Qa::micros();
+#endif
+  static const bool prefetch = Qa::enabled("prefetch");
+  static const bool ahead    = Qa::enabled("ahead");
+#if defined(RGDS_QA)
+  Qa::current.npcs = Qa::Us(npcArr.size());
+#endif
+#endif
   auto passive=std::move(sndPerc);
   sndPerc.clear();
 
   bool needSort = false;
+#if defined(RGDS)
+  static const bool stage = Qa::enabled("stage");
+  static const bool order = Qa::enabled("order");
+  static const bool roster = Qa::enabled("roster");
+  static const bool check = Qa::enabled("check_order");
+  if(roster) {
+    const auto epoch = Npc::handleEpoch.load(std::memory_order_relaxed);
+    // Detect insertion, removal and reordering even if the size is unchanged.
+    // Loads or destruction invalidate all entries, including address reuse.
+    if(idEpoch!=epoch || idOwners.size()!=npcArr.size() ||
+       !std::equal(idOwners.begin(),idOwners.end(),npcArr.begin(),[](const Npc* p, const auto& npc) {
+         return p==npc.get();
+         })) {
+      idEpoch = epoch;
+      liveIds.resize(npcArr.size());
+      idOwners.resize(npcArr.size());
+      for(size_t i=0; i<npcArr.size(); ++i) {
+        idOwners[i] = npcArr[i].get();
+        liveIds[i] = &npcArr[i]->handle().id;
+        }
+      }
+    if(check) {
+      for(size_t i=0; i<npcArr.size(); ++i)
+        if(liveIds[i]!=&npcArr[i]->handle().id)
+          throw std::logic_error("QA invalid NPC ID pointer");
+      }
+    }
+  auto inverted = [&](size_t first, size_t last) {
+    if(roster) {
+      for(size_t i=first; i<last; ++i) {
+        if(i+16<last)
+          __builtin_prefetch(liveIds[i+16]);
+        if(*liveIds[i-1]>*liveIds[i])
+          return true;
+        }
+      return false;
+      }
+    for(size_t i=first; i<last; ++i) {
+      if(stage && i+32<last)
+        __builtin_prefetch(npcArr[i+32].get());
+      if(ahead && i+16<last)
+        npcArr[i+16]->prefetchId();
+      if(npcArr[i-1]->handle().id>npcArr[i]->handle().id)
+        return true;
+      }
+    return false;
+    };
+  // IDs can be changed by scripts. Inspect the current values each tick,
+  // including the pair across each boundary. Sort and run scripts serially.
+  if(order && npcArr.size()>=256) {
+    constexpr size_t lanes = 4;
+    bool result[lanes] = {};
+    const auto pairs = npcArr.size()-1;
+    Workers::parallelTasks(lanes,[&](size_t i) {
+      result[i] = inverted(1+pairs*i/lanes,1+pairs*(i+1)/lanes);
+      });
+    for(auto r:result)
+      needSort |= r;
+    if(check && needSort!=(!std::is_sorted(npcArr.begin(),npcArr.end(),[](const auto& a,const auto& b) {
+         return a->handle().id<b->handle().id;
+         })))
+      throw std::logic_error("QA NPC order differs from serial check");
+    } else {
+    needSort = inverted(1,npcArr.size());
+    }
+#if defined(RGDS_QA)
+  Qa::current.order = Qa::micros()-npcStart;
+#endif
+#else
   for(size_t i=1; i<npcArr.size(); ++i) {
     auto& a = npcArr[i-1];
     auto& b = npcArr[i-0];
@@ -164,6 +249,7 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
       break;
       }
     }
+#endif
 
   if(needSort) {
     std::sort(npcArr.begin(),npcArr.end(),[](std::unique_ptr<Npc>& a, std::unique_ptr<Npc>& b){
@@ -175,12 +261,25 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
   const bool freeCam = (camera!=nullptr && camera->isFree());
   const auto pl      = owner.player();
   for(size_t i=0; i<npcArr.size(); ++i) {
+#if defined(RGDS)
+    static const bool movement = Qa::enabled("movement");
+    if(movement) {
+      if(i+14<npcArr.size())
+        npcArr[i+14]->prefetchTickPointers();
+      if(i+6<npcArr.size())
+        npcArr[i+6]->prefetchTickData();
+      } else if(prefetch && i+6<npcArr.size())
+      npcArr[i+6]->prefetchTick();
+#endif
     auto& npc = *npcArr[i];
     uint64_t d = (pl==&npc ? dtPlayer : dt);
     if(freeCam && pl==&npc)
       continue;
     npc.tick(d);
     }
+#if defined(RGDS_QA)
+  Qa::current.npc += Qa::micros()-npcStart;
+#endif
 
   for(auto& i:routines) {
     auto s = i.stateByTime(owner.time());
@@ -197,8 +296,38 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
   for(CollisionZone* z:collisionZn)
     z->tick(dt);
 
-  for(auto& i:interactiveObj)
-    i->tick(dt);
+#if defined(RGDS)
+#if defined(RGDS_QA)
+  const auto interactive = Qa::micros();
+  Qa::current.mobs = Qa::Us(interactiveObj.size());
+#endif
+  if(!activeMobs.empty()) {
+    static const bool check = Qa::enabled("check_mobs");
+    for(size_t i=0; i<interactiveObj.size(); ++i) {
+      auto* mob = interactiveObj.begin()[i];
+      if(activeMobs[i]) {
+        mob->tick(dt);
+        } else {
+#if defined(RGDS_QA)
+        ++Qa::current.asleep;
+#endif
+        if(check && !mob->canSleep())
+          throw std::logic_error("QA stale interactive state");
+        }
+      }
+    } else if(prefetch) {
+    for(auto i=interactiveObj.begin(), end=interactiveObj.end(); i!=end; ++i) {
+      if(end-i>12)
+        i[12]->prefetchTick();
+      (*i)->tick(dt);
+      }
+    } else
+#endif
+    for(auto& i:interactiveObj)
+      i->tick(dt);
+#if defined(RGDS_QA)
+  Qa::current.interactive += Qa::micros()-interactive;
+#endif
 
   for(auto i:triggersTk)
     i->tick(dt);
@@ -220,6 +349,9 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
       }
     }
 
+#if defined(RGDS_QA)
+  const auto policy = Qa::micros();
+#endif
   npcNear.clear();
   //const int   PERC_DIST_INTERMEDIAT = 1000;
   const float nearDist              = 3000*3000;
@@ -227,7 +359,27 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
 
   auto cpos  = camera!=nullptr ? camera->originLwc() : Vec3();
   auto plPos = pl!=nullptr ? pl->position() : cpos;
+#if defined(RGDS)
+  static const bool gather = Qa::enabled("posequeue");
+  if(gather) {
+    poseList.clear();
+    poseOwners.clear();
+    poseEpoch = Npc::handleEpoch.load(std::memory_order_relaxed);
+    }
+  for(size_t index=0; index<npcArr.size(); ++index) {
+    if(ahead && index+12<npcArr.size())
+      npcArr[index+12]->prefetchPolicy();
+    auto& i = npcArr[index];
+    if(gather) {
+      // Only Npc::tick writes deferredMs. Read it with the adjacent AI
+      // policy. All other animation tests stay live.
+      poseOwners.push_back(i.get());
+      if(!i->deferredAnimation())
+        poseList.push_back(i.get());
+      }
+#else
   for(auto& i:npcArr) {
+#endif
     float dist = (i->position()-plPos).quadLength();
     if(dist<nearDist){
       npcNear.push_back(i.get());
@@ -244,10 +396,49 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
     //   i->setProcessPolicy(NpcProcessPolicy::AiFar2);
     }
   tickNear(dt);
-
+#if defined(RGDS_QA)
+  Qa::current.policy += Qa::micros()-policy;
+  Qa::current.nearNpcs = Qa::Us(npcNear.size());
+  static const bool audit = Qa::enabled("audit");
+  if(audit) {
+    uint64_t state = 14695981039346656037ull;
+    const auto add = [&](uint64_t n) { state = (state^n)*1099511628211ull; };
+    const auto point = [&](const Vec3& p) {
+      add(std::bit_cast<uint32_t>(p.x));
+      add(std::bit_cast<uint32_t>(p.y));
+      add(std::bit_cast<uint32_t>(p.z));
+      };
+    for(const auto& npc:npcArr) {
+      add(uint32_t(npc->handle().id));
+      point(npc->position());
+      add(std::bit_cast<uint32_t>(npc->rotation()));
+      add(std::bit_cast<uint32_t>(npc->rotationY()));
+      add(uint32_t(npc->processPolicy()));
+      add(uint32_t(npc->weaponState()));
+      add(uint32_t(npc->attribute(ATR_HITPOINTS)));
+      add(uint32_t(npc->attribute(ATR_MANA)));
+      add(uint32_t(npc->bodyState()));
+      add(uint32_t(npc->walkMode()));
+      add(npc->stateTime());
+      add(npc->target()==nullptr ? 0 : uint32_t(npc->target()->handle().id)+1u);
+      const auto* wp = npc->currentWayPoint();
+      add(wp!=nullptr);
+      if(wp) {
+        point(wp->pos);
+        add(wp->name.size());
+        for(char c:wp->name)
+          add(uint8_t(c));
+        }
+      }
+    Qa::current.actorState = state;
+    }
+#endif
   if(pl==nullptr)
     return;
 
+#if defined(RGDS_QA)
+  const auto perception = Qa::micros();
+#endif
   for(auto& ptr:npcNear) {
     Npc& i = *ptr;
     if(i.isPlayer() || i.isDead())
@@ -255,6 +446,9 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
 
     const uint64_t percNextTime = i.percNextTime();
     if(percNextTime<=owner.tickCount()) {
+#if defined(RGDS_QA)
+      ++Qa::current.checks;
+#endif
       i.perceptionProcess(*pl);
       }
 
@@ -263,6 +457,9 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
         passivePerceptionProcess(r, *ptr, *pl);
       }
     }
+#if defined(RGDS_QA)
+  Qa::current.perception += Qa::micros()-perception;
+#endif
   }
 
 uint32_t WorldObjects::npcId(const Npc *ptr) const {
@@ -427,18 +624,122 @@ bool WorldObjects::execTriggerEvent(const TriggerEvent& e) {
   return emitted;
   }
 
+#if defined(RGDS)
+bool WorldObjects::updateQueuedPoses(uint64_t dt) {
+  // Check all addresses again. Loading and destruction also invalidate
+  // pointers when an allocator reuses the address of a previous NPC.
+  if(poseEpoch!=Npc::handleEpoch.load(std::memory_order_relaxed) || poseOwners.size()!=npcArr.size() ||
+     !std::equal(poseOwners.begin(),poseOwners.end(),npcArr.begin(),
+                 [](const Npc* p,const auto& item){ return p==item.get(); })) {
+    return false;
+    }
+  static const bool check = Qa::enabled("check_posequeue");
+  if(check) {
+    size_t at = 0;
+    for(const auto& item:npcArr)
+      if(!item->deferredAnimation() && poseList.at(at++)!=item.get())
+        throw std::logic_error("QA pose queue order changed");
+    if(at!=poseList.size())
+      throw std::logic_error("QA pose queue retained a deferred actor");
+    }
+  if(poseList.empty())
+    return true;
+  static const bool prep = Qa::enabled("prep");
+  std::atomic<size_t> next{0};
+  Workers::parallelTasks(std::min<size_t>(4,poseList.size()),[&](size_t) {
+    for(;;) {
+      const auto first = next.fetch_add(4,std::memory_order_relaxed);
+      if(first>=poseList.size())
+        break;
+      const auto end = std::min(poseList.size(),first+4);
+      for(auto i=first; i<end; ++i) {
+        if(prep && i+8<poseList.size())
+          poseList[i+8]->prefetchAnimation();
+        if(prep && i+4<poseList.size())
+          poseList[i+4]->prefetchPose();
+        poseList[i]->updateAnimation(dt);
+        }
+      }
+    });
+  return true;
+  }
+#endif
+
 void WorldObjects::updateAnimation(uint64_t dt) {
   static bool doAnim=true;
   if(!doAnim)
     return;
   if(dt==0)
     return;
+#if defined(RGDS)
+#if defined(RGDS_QA)
+  const auto start = Qa::micros();
+#endif
+  static const bool prep = Qa::enabled("prep");
+  static const bool gather = Qa::enabled("posequeue");
+  if(!gather || !updateQueuedPoses(dt)) {
+    Workers::parallelTasks(npcArr,[this,dt](std::unique_ptr<Npc>& i) {
+      if(prep) {
+        const size_t at = size_t(&i-npcArr.data());
+        if(at+16<npcArr.size())
+          npcArr[at+16]->prefetchAnimation();
+        if(at+8<npcArr.size())
+          npcArr[at+8]->prefetchPose();
+        }
+      i->updateAnimation(dt);
+      });
+    }
+#else
   Workers::parallelTasks(npcArr,[dt](std::unique_ptr<Npc>& i){
     i->updateAnimation(dt);
     });
-  interactiveObj.parallelFor([dt](Interactive& i){
-    i.updateAnimation(dt);
-    });
+#endif
+#if defined(RGDS)
+#if defined(RGDS_QA)
+  const auto interactive = Qa::micros();
+  Qa::current.npcAnim += interactive-start;
+#endif
+  if(!quietPoses.empty()) {
+    // Only a settled, silent pose without effects, items or overlays can
+    // register here. Loading, motion, interaction and any animation request
+    // clear the entry in wake(). Keep advancing the original pose clock.
+    const auto now = owner.tickCount();
+    static const bool check = Qa::enabled("check_pose");
+    static const bool rest = Qa::enabled("rest");
+#if defined(RGDS_QA)
+    if(check && Qa::current.id%500==0) {
+      size_t parked = 0, idle = 0;
+      for(auto* pose:quietPoses) {
+        if(pose && pose->quietMobsi(now,rest)) {
+          ++parked;
+          if(!pose->hasAnim())
+            ++idle;
+          }
+        }
+      Log::i("QA interactive=",quietPoses.size()," parked=",parked," unanimated=",idle);
+      }
+#endif
+    Workers::parallelTasks(quietPoses,[this,now,dt](Pose*& entry) {
+      const size_t i = size_t(&entry-quietPoses.data());
+      Pose* cached = entry;
+      const bool idle = cached && cached->quietMobsi(now,rest);
+      if(idle && !check) {
+        cached->advanceMobsi(now);
+        return;
+        }
+      entry = nullptr;
+      interactiveObj.begin()[i]->updateAnimation(dt);
+      if(idle && entry!=cached)
+        throw std::logic_error("QA invalid quiet pose");
+      });
+    } else
+#endif
+    interactiveObj.parallelFor([dt](Interactive& i){
+      i.updateAnimation(dt);
+      });
+#if defined(RGDS_QA)
+  Qa::current.mobAnim += Qa::micros()-interactive;
+#endif
   }
 
 bool WorldObjects::isTargeted(Npc& dst) {
@@ -720,6 +1021,14 @@ Item* WorldObjects::addItemDyn(size_t itemInstance, const Tempest::Matrix4x4& po
 
 void WorldObjects::addInteractive(Interactive* obj) {
   interactiveObj.add(obj);
+#if defined(RGDS)
+  static const bool cache = Qa::enabled("interactive");
+  if(cache)
+    obj->trackTick(activeMobs.emplace_back(1));
+  static const bool park = Qa::enabled("park");
+  if(park)
+    obj->trackAnimation(quietPoses);
+#endif
   }
 
 void WorldObjects::addStatic(StaticObj* obj) {

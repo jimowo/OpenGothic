@@ -1,4 +1,7 @@
 #include "collisionworld.h"
+#if defined(RGDS)
+#include "qa_broadphase.h"
+#endif
 #include "physicvbo.h"
 
 #include "physics/physics.h"
@@ -31,7 +34,11 @@ CollisionWorld::CollisionBody::~CollisionBody() {
   owner->touchAabbs();
   }
 
+#if defined(RGDS)
+struct CollisionWorld::Broadphase : Rgds::Qa::BroadphaseCache {
+#else
 struct CollisionWorld::Broadphase : btDbvtBroadphase {
+#endif
   struct BroadphaseRayTester : btDbvt::ICollide {
     btBroadphaseRayCallback& m_rayCallback;
     BroadphaseRayTester(btBroadphaseRayCallback& orgCallback) : m_rayCallback(orgCallback) {}
@@ -51,6 +58,10 @@ struct CollisionWorld::Broadphase : btDbvtBroadphase {
     BroadphaseRayTester callback(rayCallback);
     btAlignedObjectArray<const btDbvtNode*>* stack = &rayTestStk;
 
+#if defined(RGDS)
+    if(cachedRay(rayFrom,rayTo,rayCallback,aabbMin,aabbMax,*stack))
+      return;
+#endif
     m_sets[0].rayTestInternal(m_sets[0].m_root,
         rayFrom,
         rayTo,

@@ -75,6 +75,9 @@ class MeshObjects final {
         size_t                  subCount=0;
 
         std::unique_ptr<InstanceStorage::Id> anim;
+#if defined(RGDS)
+        uint64_t lastPalette = 0, lastVersion = 0;
+#endif
 
         const ProtoMesh*        proto   =nullptr;
         const Skeleton*         skeleton=nullptr;

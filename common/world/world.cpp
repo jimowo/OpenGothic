@@ -1,4 +1,8 @@
 #include "world.h"
+#if defined(RGDS_QA)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 
 #include <functional>
 #include <future>
@@ -390,9 +394,19 @@ void World::tick(uint64_t dt) {
   if(!doTicks)
     return;
   wobj.tick(dt,dt);
+#if defined(RGDS_QA)
+  const auto physics = Qa::micros();
+#endif
   wdynamic->tick(dt);
+#if defined(RGDS_QA)
+  const auto audio = Qa::micros();
+  Qa::current.physics += audio-physics;
+#endif
   if(auto pl = player())
     wsound.tick(*pl);
+#if defined(RGDS_QA)
+  Qa::current.audio += Qa::micros()-audio;
+#endif
   globFx->tick(dt);
   }
 
@@ -1051,6 +1065,9 @@ void World::detectItem(const Tempest::Vec3& p, const float r, const std::functio
   }
 
 WayPath World::wayTo(const Npc &npc, const WayPoint &end) const {
+#if defined(RGDS_QA)
+  Qa::pathQuery();
+#endif
   const auto npcPos = npc.centerPosition();
 
   auto begin = npc.currentWayPoint();

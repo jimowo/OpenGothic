@@ -73,6 +73,10 @@ class Workers final {
     bool                              running=true;
 
     std::thread                       th[MAX_THREADS];
+#if defined(RGDS)
+    bool                              compact = false;
+    uint32_t                          threads = MAX_THREADS;
+#endif
 
     std::mutex                        sync;
     std::condition_variable           workWait;

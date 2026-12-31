@@ -22,6 +22,17 @@ class Shaders {
       T_Shadow,
       T_Vsm,
       T_Main,
+#if defined(RGDS)
+      T_Early,
+      T_EarlyRows,
+      T_Rows,
+      T_RowsPlain,
+      T_Plain,
+      T_Simple,
+      T_Shift,
+      T_Clip,
+      T_Edge,
+#endif
       };
 
     struct Options {
@@ -77,6 +88,9 @@ class Shaders {
 
     Tempest::RenderPipeline  underwaterT, underwaterS;
     Tempest::RenderPipeline  waterReflection, waterReflectionSSR;
+#if defined(RGDS)
+    Tempest::RenderPipeline  qaSky, qaAmbient;
+#endif
 
     Tempest::RenderPipeline  tonemapping, tonemappingUpscale;
 

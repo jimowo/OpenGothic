@@ -1,4 +1,7 @@
 #include "mdlvisual.h"
+#if defined(RGDS)
+#include "qa.h"
+#endif
 
 #include "graphics/mesh/skeleton.h"
 #include "game/serialize.h"
@@ -501,6 +504,31 @@ bool MdlVisual::isUsingTorch() const {
 bool MdlVisual::updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint64_t dt, bool force) {
   Pose&    pose      = *skInst;
   uint64_t tickCount = world.tickCount();
+#if defined(RGDS)
+  // Interactive ObjVisuals can acquire slot items and triggered effects,
+  // but never NPC equipment or spells. A settled single-frame animation
+  // with neither sound nor particle events only needs its clock advanced.
+  static const bool quiet = Rgds::Qa::enabled("quiet");
+  static const bool rest  = Rgds::Qa::enabled("rest");
+  if(quiet && mobsi && !npc && !force && pose.quietMobsi(tickCount,rest) &&
+     effects.empty() && item.empty() && attach.empty()) {
+    solver.update(tickCount);
+    static const bool check = Rgds::Qa::enabled("check_pose");
+    if(check) {
+      pose.setObjectMatrix(pos,false);
+      bool reused = false;
+      if(pose.updateMobsi(tickCount,false,reused) || (!reused && pose.hasAnim()) ||
+         torch.view || pfx.view.handle() || hnpcVisual.view.handle() ||
+         !head.view.isEmpty() || !sword.view.isEmpty() || !shield.view.isEmpty() ||
+         !bow.view.isEmpty() || !ammunition.view.isEmpty() || !stateItm.view.isEmpty())
+        throw std::logic_error("QA interactive has live attachments or a changed pose");
+      }
+    pose.advanceMobsi(tickCount);
+    if(!solver.hasOverlays())
+      mobsi->parkAnimation(pose);
+    return false;
+    }
+#endif
   auto     pos3      = Vec3{pos.at(3,0), pos.at(3,1), pos.at(3,2)};
 
   if(npc!=nullptr && world.isInSfxRange(pos3))
@@ -522,7 +550,15 @@ bool MdlVisual::updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint
 
   solver.update(tickCount);
   pose.setObjectMatrix(pos,false);
+#if defined(RGDS)
+  static const bool reuse = Rgds::Qa::enabled("fixedpose");
+  bool reused = false;
+  const bool changed = reuse && mobsi ? pose.updateMobsi(tickCount,force,reused) : pose.update(tickCount,force);
+  if(reused)
+    syncAttaches();
+#else
   const bool changed = pose.update(tickCount, force);
+#endif
 
   if(changed)
     view.setPose(pos,pose);
@@ -938,6 +974,10 @@ bool MdlVisual::startAnimDialog(Npc &npc) {
 
   const uint16_t count = Gothic::inst().version().dialogGestureCount();
   const int      id    = std::rand()%count + 1;
+#if defined(RGDS_QA)
+  if(Rgds::Qa::enabled("gestures"))
+    std::fprintf(stderr,"QA_GESTURE %lld %d %d\n",(long long)Rgds::Qa::gameMs(),int(npc.handle().id),id);
+#endif
 
   char name[32]={};
   std::snprintf(name,sizeof(name),"T_DIALOGGESTURE_%02d",id);

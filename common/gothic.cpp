@@ -1,4 +1,8 @@
 #include "gothic.h"
+#if defined(RGDS_QA)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 
 #include <Tempest/Log>
 #include <Tempest/TextCodec>
@@ -608,8 +612,14 @@ void Gothic::tick(uint64_t dt) {
 
   if(game)
     game->tick(dt);
+#if defined(RGDS_QA)
+  const auto audio = Qa::micros();
+#endif
   if(game && game->world())
     sndFx->tick(game->world());
+#if defined(RGDS_QA)
+  Qa::current.audio += Qa::micros()-audio;
+#endif
   }
 
 void Gothic::tickGlobalSounds() {

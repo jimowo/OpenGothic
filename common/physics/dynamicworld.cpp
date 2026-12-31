@@ -3,6 +3,9 @@
 #include "collisionworld.h"
 #include "physicmeshshape.h"
 #include "physicvbo.h"
+#if defined(RGDS)
+#include "qa_land.h"
+#endif
 #include "graphics/mesh/skeleton.h"
 
 #include <algorithm>
@@ -139,6 +142,9 @@ struct DynamicWorld::NpcBodyList final {
   struct Record final {
     NpcBody* body = nullptr;
     float    x    = 0.f;
+#if defined(RGDS)
+    uint32_t saved = uint32_t(-1);
+#endif
     };
 
   NpcBodyList(DynamicWorld& wrld):wrld(wrld){
@@ -418,8 +424,20 @@ struct DynamicWorld::NpcBodyList final {
     std::sort(frozen.begin(),frozen.end(),[](Record& a,Record& b){
       return a.x < b.x;
       });
-    for(size_t i=0; i<frozen.size(); ++i)
+    for(size_t i=0; i<frozen.size(); ++i) {
+#if defined(RGDS)
+      if(remember) {
+        auto& entry = frozen[i];
+        if(entry.saved==i) {
+          if(check && entry.body->frozen!=i)
+            throw std::logic_error("QA invalid frozen body index");
+          continue;
+          }
+        entry.saved = uint32_t(i);
+        }
+#endif
       frozen[i].body->frozen = i;
+      }
     }
 
   void tickAabbs() {
@@ -430,6 +448,9 @@ struct DynamicWorld::NpcBodyList final {
         body.pop_back();
 
         b.x = b.body->pos.x;
+#if defined(RGDS)
+        b.saved = uint32_t(-1);
+#endif
         frozen.push_back(b);
         } else {
         ++i;
@@ -441,6 +462,15 @@ struct DynamicWorld::NpcBodyList final {
         frozen[i]=frozen.back();
         frozen.pop_back();
         }
+#if defined(RGDS)
+      // onMove either keeps the old time or clears this record and
+      // moves the body out. Newly frozen bodies are older than tick.
+      else if(remember) {
+        if(check && frozen[i].body->lastMove==tick)
+          throw std::logic_error("QA moved body in frozen list");
+        ++i;
+        }
+#endif
       else if(frozen[i].body->lastMove==tick){
         frozen[i].body->frozen=size_t(-1);
         body.push_back(frozen[i]);
@@ -458,6 +488,10 @@ struct DynamicWorld::NpcBodyList final {
 
   DynamicWorld&         wrld;
   std::vector<Record>   body, frozen;
+#if defined(RGDS)
+  const bool remember = Rgds::Qa::enabled("bodies");
+  const bool check    = Rgds::Qa::enabled("check_bodies");
+#endif
 
   uint64_t              tick   = 0;
   float                 maxRXZ = 0;
@@ -588,7 +622,11 @@ DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh) {
   if(!landMesh->isEmpty()) {
     Tempest::Matrix4x4 mt;
     mt.identity();
+#if defined(RGDS)
+    landShape.reset(Rgds::Qa::landscape(*landMesh));
+#else
     landShape.reset(new btMultimaterialTriangleMeshShape(landMesh.get(),landMesh->useQuantization(),true));
+#endif
     landBody = world->addCollisionBody(*landShape,mt,DynamicWorld::materialFriction(zenkit::MaterialGroup::NONE));
     landBody->setUserIndex(C_Landscape);
 
@@ -601,7 +639,11 @@ DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh) {
   if(!waterMesh->isEmpty()) {
     Tempest::Matrix4x4 mt;
     mt.identity();
+#if defined(RGDS)
+    waterShape.reset(Rgds::Qa::landscape(*waterMesh));
+#else
     waterShape.reset(new btMultimaterialTriangleMeshShape(waterMesh.get(),waterMesh->useQuantization(),true));
+#endif
     waterBody = world->addCollisionBody(*waterShape,mt,0);
     waterBody->setUserIndex(C_Water);
     waterBody->setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT | btCollisionObject::CF_NO_CONTACT_RESPONSE);

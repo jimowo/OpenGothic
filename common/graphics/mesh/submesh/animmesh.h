@@ -23,8 +23,11 @@ class AnimMesh {
 
     Tempest::VertexBuffer<VertexA> vbo;
     Tempest::IndexBuffer<uint32_t> ibo;
-#ifdef RGDS
-    std::vector<uint8_t> meshletIndices;
+#if defined(RGDS)
+    Rgds::Qa::MeshIndices meshletIndices;
+#if defined(RGDS_QA)
+    std::vector<uint8_t> coarse;
+#endif
 #endif
     Tempest::StorageBuffer         ibo8;
     std::vector<SubMesh>           sub;

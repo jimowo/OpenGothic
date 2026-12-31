@@ -1,4 +1,8 @@
 #include "visualobjects.h"
+#if defined(RGDS)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 
 #include <Tempest/Log>
 #include <algorithm>
@@ -169,7 +173,14 @@ void VisualObjects::updateInstance(size_t id, Matrix4x4* pos) {
   d.setPosition(pos==nullptr ? obj.pos : *pos);
   d.animPtr = obj.animPtr;
   d.fatness = obj.fatness*0.5f;
-  obj.objInstance.set(&d, 0, sizeof(d));
+#if defined(RGDS)
+  static const bool onDemand = Qa::enabled("skin") && Qa::enabled("ondemand");
+  static_assert(sizeof(InstanceDesc)==64);
+  if(onDemand && (obj.type==DrawCommands::Animated || obj.type==DrawCommands::Movable || obj.type==DrawCommands::Morph))
+    obj.objInstance.setObject(&d);
+  else
+#endif
+    obj.objInstance.set(&d, 0, sizeof(d));
 
 #ifdef RGDS
   if(obj.type==DrawCommands::Static && obj.clusterCount>1) {
@@ -181,6 +192,9 @@ void VisualObjects::updateInstance(size_t id, Matrix4x4* pos) {
       scale = std::max(scale, v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
       }
     scale = std::sqrt(scale);
+    static const bool trackView = Qa::enabled("guard");
+    if(trackView)
+      clustersMem.markClusters(obj.clusterId,obj.clusterCount);
     auto& parent = clustersMem[obj.clusterId];
     parent.pos = Vec3(matrix[3][0],matrix[3][1],matrix[3][2]);
     parent.r = (obj.bucketId->staticMesh->bbox.rConservative+std::abs(d.fatness))*scale + obj.bucketId->mat.waveMaxAmplitude;
@@ -311,6 +325,10 @@ VisualObjects::Item VisualObjects::get(const AnimMesh& mesh, const Material& mat
   obj.animPtr     = anim.offsetId<Matrix4x4>();
   obj.objInstance = instanceMem.alloc(sizeof(InstanceDesc));
   clustersMem[obj.clusterId].instanceId = obj.objInstance.offsetId<InstanceDesc>();
+#if defined(RGDS)
+  static_assert(sizeof(InstanceDesc)==sizeof(Matrix4x4));
+  instanceMem.bindPose(clustersMem[obj.clusterId].instanceId,obj.animPtr);
+#endif
 
   updateInstance(id);
   updateRtAs(id);
@@ -532,9 +550,21 @@ void VisualObjects::setAsGhost(size_t id, bool g) {
   }
 
 void VisualObjects::prepareGlobals(Encoder<CommandBuffer>& enc, uint8_t fId) {
+#if defined(RGDS)
+  static const bool defer = Qa::enabled("skin");
+  if(defer)
+    drawCmd.prepareMainView(fId);
+#if defined(RGDS_QA)
+  const auto instances = Qa::micros();
+#endif
+#endif
   instanceMem.commit(enc, fId);
+#if defined(RGDS_QA)
+  Qa::current.instances = Qa::micros()-instances;
+#endif
 #ifdef RGDS
-  drawCmd.prepareMainView(fId);
+  if(!defer)
+    drawCmd.prepareMainView(fId);
 #else
   clustersMem.commit(enc, fId);
   drawCmd.commit(enc);
@@ -682,6 +712,12 @@ void VisualObjects::drawWater(Tempest::Encoder<Tempest::CommandBuffer>& cmd) {
   }
 
 void VisualObjects::drawGBuffer(Tempest::Encoder<CommandBuffer>& cmd) {
+#if defined(RGDS)
+  if(cmd.sectionCount()) {
+    drawCmd.drawSections(cmd);
+    return;
+    }
+#endif
   // return;
   drawCmd.drawCommon(cmd, SceneGlobals::V_Main, Material::Solid);
   drawCmd.drawCommon(cmd, SceneGlobals::V_Main, Material::AlphaTest);
@@ -707,6 +743,9 @@ void VisualObjects::notifyTlas(const Material& m, RtScene::Category cat) {
   }
 
 void VisualObjects::postFrameupdate() {
+#if defined(RGDS)
+  drawCmd.finishIndices();
+#endif
   instanceMem.join();
   }
 

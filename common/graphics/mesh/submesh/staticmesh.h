@@ -8,6 +8,7 @@
 #include "graphics/bounds.h"
 #ifdef RGDS
 #include "packedmesh.h"
+#include "qa_indices.h"
 #endif
 
 #include "resources.h"
@@ -52,8 +53,8 @@ class StaticMesh {
 
     Tempest::VertexBuffer<Vertex>   vbo;
     Tempest::IndexBuffer<uint32_t>  ibo;
-#ifdef RGDS
-    std::vector<uint8_t> meshletIndices;
+#if defined(RGDS)
+    Rgds::Qa::MeshIndices meshletIndices;
 #endif
     Tempest::StorageBuffer          ibo8;
     MorphAnim                       morph;

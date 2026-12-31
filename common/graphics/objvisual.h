@@ -31,6 +31,9 @@ class ObjVisual {
 
     bool updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint64_t dt, bool force);
     void processLayers(World& world);
+#if defined(RGDS)
+    bool hasPendingLayers() const;
+#endif
     void syncPhysics();
 
     const ProtoMesh* protoMesh() const;

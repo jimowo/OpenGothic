@@ -15,6 +15,9 @@
 #include "world/waypath.h"
 
 #include <cstdint>
+#if defined(RGDS)
+#include <atomic>
+#endif
 #include <string>
 
 #include <zenkit/addon/daedalus.hh>
@@ -117,6 +120,54 @@ class Npc final {
     void       setWalkMode(WalkBit m);
     WalkBit    walkMode() const;
     void       tick(uint64_t dt);
+#if defined(RGDS)
+    // The script may change an ID at any time. Track only the lifetime
+    // of the object containing it, so comparisons still read the live ID.
+    static inline std::atomic<uint64_t> handleEpoch{1};
+
+    bool deferredAnimation() const { return deferredMs!=0; }
+    void prefetchAnimation() const {
+      __builtin_prefetch(&deferredMs);
+      __builtin_prefetch(&durtyTranform);
+      visual.prefetchHeader();
+      }
+    void prefetchPose() const {
+      if(deferredMs==0)
+        visual.prefetchPose();
+      }
+    void prefetchPolicy() const {
+      __builtin_prefetch(&x);
+      __builtin_prefetch(&aiPolicy);
+      }
+    void prefetchId() const {
+      __builtin_prefetch(&hnpc->id);
+      }
+    // The movement state, pose origin and live script ID lie on separate
+    // cache lines. Fetch the pointers first, then their payloads. No game
+    // value is cached across calls to a script or another NPC's tick.
+    void prefetchTickPointers() const {
+      __builtin_prefetch(&hnpc);
+      visual.prefetchCenter();
+      }
+    void prefetchTickData() const {
+      prefetchId();
+      visual.pose().prefetchY();
+      __builtin_prefetch(&aiPolicy);
+      __builtin_prefetch(&deferredMs,1);
+      __builtin_prefetch(&aiQueue);
+      __builtin_prefetch(&castLevel);
+      __builtin_prefetch(&currentTarget);
+      mvAlgo.prefetchState();
+      }
+    void prefetchTick() const {
+      __builtin_prefetch(&x);
+      __builtin_prefetch(&aiPolicy);
+      __builtin_prefetch(&aiQueue);
+      __builtin_prefetch(&castLevel);
+      __builtin_prefetch(&currentTarget);
+      __builtin_prefetch(&mvAlgo);
+      }
+#endif
     void       tickAnimationTags();
     bool       startClimb(JumpStatus jump);
 

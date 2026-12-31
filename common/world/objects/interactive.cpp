@@ -106,6 +106,9 @@ Interactive::Interactive(Vob* parent, World &world, const zenkit::VMovableObject
   }
 
 void Interactive::load(Serialize &fin) {
+#if defined(RGDS)
+  wake();
+#endif
   Vob::load(fin);
 
   fin.read(vobName,focName,mdlVisual);
@@ -170,6 +173,9 @@ void Interactive::save(Serialize &fout) const {
   }
 
 void Interactive::postValidate() {
+#if defined(RGDS)
+  wake();
+#endif
   for(auto& i:attPos)
     if(i.user!=nullptr && i.user->interactive()!=this)
       i.user = nullptr;
@@ -216,6 +222,9 @@ void Interactive::drawVobRay(DbgPainter& p, const Npc& npc) const {
   }
 
 void Interactive::resetPositionToTA(int32_t state) {
+#if defined(RGDS)
+  wake();
+#endif
   for(auto& i:attPos)
     if(i.user!=nullptr && i.user->isPlayer())
       return;
@@ -229,6 +238,9 @@ void Interactive::resetPositionToTA(int32_t state) {
   }
 
 void Interactive::setVisual(const zenkit::VirtualObject& vob) {
+#if defined(RGDS)
+  wake();
+#endif
   visual.setVisual(vob,world,true);
   visual.setObjMatrix(transform());
   visual.setInteractive(this);
@@ -245,9 +257,26 @@ void Interactive::setVisual(const zenkit::VirtualObject& vob) {
   }
 
 void Interactive::updateAnimation(uint64_t dt) {
-  if(visual.updateAnimation(nullptr,this,world,dt,false))
+  if(visual.updateAnimation(nullptr,this,world,dt,false)) {
     animChanged = true;
+#if defined(RGDS)
+    wake();
+#endif
+    }
   }
+
+#if defined(RGDS)
+bool Interactive::canSleep() const {
+  // Only skip calls for which processLayers, physics and every interaction
+  // point have no work. Animation, effects and sound still update normally.
+  if(animChanged || visual.hasPendingLayers())
+    return false;
+  for(const auto& p:attPos)
+    if(p.user || (state!=-1 && (rewind || p.started==Quit)))
+      return false;
+  return true;
+  }
+#endif
 
 void Interactive::tick(uint64_t dt) {
   visual.processLayers(world);
@@ -279,6 +308,10 @@ void Interactive::tick(uint64_t dt) {
         i.started = NotStarted;
         }
       }
+#if defined(RGDS)
+    if(tickFlag && canSleep())
+      *tickFlag = 0;
+#endif
     return;
     }
 
@@ -293,6 +326,9 @@ void Interactive::tick(uint64_t dt) {
   }
 
 void Interactive::onKeyInput(KeyCodec::Action act) {
+#if defined(RGDS)
+  wake();
+#endif
   if(world.tickCount()<waitAnim)
     return;
 
@@ -487,6 +523,9 @@ bool Interactive::setMobState(std::string_view scheme, int32_t st) {
   if(schemeName()!=scheme)
     return ret;
 
+#if defined(RGDS)
+  wake();
+#endif
   string_frm name("S_S",st);
   if(visual.startAnimAndGet(name,world.tickCount())!=nullptr || !visual.hasAnim(name)) {
     setState(st);
@@ -566,6 +605,9 @@ Inventory &Interactive::inventory()  {
   }
 
 void Interactive::setSlotItem(MeshObjects::Mesh&& itm, std::string_view slot) {
+#if defined(RGDS)
+  wake();
+#endif
   visual.setSlotItem(std::move(itm),slot);
   }
 
@@ -771,6 +813,9 @@ bool Interactive::canQuitAtState(const Npc& npc, int32_t state) const {
   }
 
 bool Interactive::attach(Npc& npc, Interactive::Pos& to) {
+#if defined(RGDS)
+  wake();
+#endif
   assert(to.user==nullptr);
 
   auto mat = nodeTranform(&npc,to);
@@ -841,6 +886,9 @@ bool Interactive::attach(Npc &npc) {
   }
 
 bool Interactive::detach(Npc &npc, bool quick) {
+#if defined(RGDS)
+  wake();
+#endif
   for(auto& i:attPos) {
     if(i.user==&npc && i.attachMode) {
       if(quick || canQuitAtState(*i.user,state)) {
@@ -968,6 +1016,9 @@ Tempest::Matrix4x4 Interactive::mapBone(std::string_view nodeName) const {
   }
 
 const Animation::Sequence* Interactive::setAnim(Interactive::Anim t) {
+#if defined(RGDS)
+  wake();
+#endif
   int  dir       = (t==Anim::Out || t==Anim::ToStand) ? -1 : 1;
   int  st[]      = {state,state+dir};
   char ss[2][12] = {};
@@ -1020,6 +1071,9 @@ bool Interactive::setAnim(Npc* npc, Anim dir) {
   }
 
 void Interactive::setState(int st) {
+#if defined(RGDS)
+  wake();
+#endif
   state = st;
   onStateChanged();
   }
@@ -1099,6 +1153,9 @@ void Interactive::marchInteractives(DbgPainter &p) const {
   }
 
 void Interactive::moveEvent() {
+#if defined(RGDS)
+  wake();
+#endif
   Vob::moveEvent();
   visual.setObjMatrix(transform());
   }

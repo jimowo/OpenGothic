@@ -1,4 +1,8 @@
 #include "workers.h"
+#if defined(RGDS)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 #include "utils/string_frm.h"
 
 #include <Tempest/Platform>
@@ -72,8 +76,17 @@ const size_t Workers::taskPerThread = 128;
 const size_t Workers::taskPerStep   = 1;
 
 Workers::Workers() {
+#if defined(RGDS)
+  compact = Qa::enabled("workers");
+  if(compact)
+    threads = uint32_t(std::max(1,int(maxThreads())-1));
+#endif
   size_t id=0;
   for(auto& i:th) {
+#if defined(RGDS)
+    if(id==threads)
+      break;
+#endif
     i = std::thread([this,id]() noexcept {
       threadFunc(id);
       });
@@ -84,10 +97,19 @@ Workers::Workers() {
 Workers::~Workers() {
   running  = false;
   workSet  = nullptr;
+#if defined(RGDS)
+  workSize = threads;
+#else
   workSize = MAX_THREADS;
+#endif
   execWork(minWorkSize<void,void>());
-  for(auto& i:th)
+  for(auto& i:th) {
+#if defined(RGDS)
+    if(!i.joinable())
+      continue;
+#endif
     i.join();
+    }
   }
 
 Workers &Workers::inst() {
@@ -124,7 +146,11 @@ void Workers::threadFunc(size_t id) {
 
     if(workSet==nullptr) {
       auto idx = progressIt.fetch_add(1);
+#if defined(RGDS)
+      workFunc(reinterpret_cast<void*>(uintptr_t(idx)), 1);
+#else
       workFunc(workSet+idx, 1);
+#endif
       } else {
       taskLoop();
       }
@@ -180,18 +206,40 @@ void Workers::execWork(uint32_t& minElts) {
     return;
     }
 
+#if defined(RGDS)
+  // On the four-core device the caller owns the first partition.
+  static const bool cull = Qa::enabled("cull");
+  const bool first = (compact || cull) && running && workSet==nullptr;
+  if(first)
+    --taskCount;
+  if(compact && workSet)
+    taskCount = std::min(taskCount, threads);
+  progressIt.store(first ? 1 : 0);
+#else
   progressIt.store(0);
+#endif
   taskDone.store(0);
 
   {
   std::unique_lock<std::mutex> lck(sync);
   workTbd = int32_t(taskCount);
   }
-  workWait.notify_all();
+#if defined(RGDS)
+  if(cull && first) {
+    for(uint32_t i=0; i<taskCount; ++i)
+      workWait.notify_one();
+    } else
+#endif
+    workWait.notify_all();
 
   uint32_t cnt = 0;
   if(workSet==nullptr) {
-    std::this_thread::yield();
+#if defined(RGDS)
+    if(first)
+      workFunc(nullptr,1);
+    else
+#endif
+      std::this_thread::yield();
     } else {
     cnt = taskLoop(); (void)cnt;
     }

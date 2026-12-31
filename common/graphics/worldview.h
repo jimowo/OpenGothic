@@ -35,6 +35,9 @@ class WorldView {
 
     void preFrameUpdate(const Camera& camera, uint64_t tickCount, uint8_t fId);
     void postFrameupdate();
+#if defined(RGDS)
+    void prefetchDepth(uint8_t fId) { visuals.prefetchDepth(fId); }
+#endif
 
     void prepareGlobals(Tempest::Encoder<Tempest::CommandBuffer> &cmd, uint8_t fId);
 

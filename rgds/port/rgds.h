@@ -11,6 +11,10 @@ class RgdsApi final: SystemApi {
     static bool prepareDisplay();
     static Rgds::Assistant* assistant();
     static void present(const void* pixels, bool gameplay);
+    static bool     pacedByDisplay();
+    static unsigned surfaceCount();
+    static int      primeFd(unsigned index, uint32_t& pitch, uint64_t& bytes);
+    static int      reserveSurface();
 
   private:
     struct Private;

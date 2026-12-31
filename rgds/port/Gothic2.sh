@@ -1,9 +1,21 @@
 #!/bin/sh
 set -eu
 base=$(CDPATH= cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = --qa45 ]; then
+  base=/data/roms/ports
+fi
 cd "$base/gothic2"
+engine="$PWD/Gothic2Notr"
 case "${1:-}" in
   "") unset RGDS_HEADLESS RGDS_CAPTURE RGDS_SECONDS; mode=play ;;
+  --qa45)
+    mode=$1
+    shift
+    [ -n "${RGDS_QA_DIR:-}" ] || exit 2
+    case "$RGDS_QA_DIR" in *[!a-zA-Z0-9_-]*) exit 2 ;; esac
+    engine="$PWD/qa/native45/Gothic2Notr-qa"
+    cd "qa/native45/$RGDS_QA_DIR"
+    export RGDS_SECONDS="${RGDS_SECONDS:-240}" RGDS_REPLAY_GAME_CLOCK=1 ;;
   --test|--probe)
     mode=$1
     shift
@@ -26,7 +38,7 @@ if [ "${RGDS_LANG:-zh}" = zh ]; then
   done
 fi
 if [ -n "${RGDS_ZH:-}" ]; then
-  if [ "$mode" = play ] && [ -z "${RGDS_TOUCH:-}" ]; then
+  if [ -z "${RGDS_HEADLESS:-}" ] && [ -z "${RGDS_TOUCH:-}" ]; then
     for node in /sys/class/input/event*; do
       case "$(readlink -f "$node/device")" in
         *fe5e0000.i2c*) export RGDS_TOUCH="/dev/input/${node##*/}"; break ;;
@@ -41,13 +53,13 @@ date -u
 helper=/data/store/apps/peel3ds/runtime/vulkan.sh
 game="$base/gothic2/game"
 if [ "$mode" != --probe ]; then
-for file in "$helper" "$base/gothic2/Gothic2Notr" "$game/Data/Worlds_Addon.vdf" "$game/_work/Data/Scripts/_compiled/GOTHIC.DAT" "$game/system/Gothic.ini"; do
+for file in "$helper" "$engine" "$game/Data/Worlds_Addon.vdf" "$game/_work/Data/Scripts/_compiled/GOTHIC.DAT" "$game/system/Gothic.ini"; do
   [ -s "$file" ] || { echo "Missing $file"; exit 2; }
 done
 if [ ! -f Gothic.ini ]; then
   cat > Gothic.ini <<'EOF'
 [INTERNAL]
-vidResIndex=2
+vidResIndex=0
 [ENGINE]
 zCloudShadowScale=0
 zEnvMappingEnabled=0
@@ -90,7 +102,7 @@ export LD_LIBRARY_PATH="$rt/lib"
 if [ "$mode" = --probe ]; then
   ./probe &
 else
-  "$base/gothic2/Gothic2Notr" -g "$game" -g2 -aa 0 -ms 0 -rt 0 -gi 0 -bl 0 "$@" &
+  "$engine" -g "$game" -g2 -aa 0 -ms 0 -rt 0 -gi 0 -bl 0 "$@" &
 fi
 child=$!
 status=0

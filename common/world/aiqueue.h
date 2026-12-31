@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <deque>
+#if defined(RGDS)
+#include <limits>
+#endif
 
 #include "game/gamescript.h"
 #include "game/constants.h"
@@ -94,6 +97,11 @@ class AiQueue {
     static AiAction aiPrintScreen(int time, std::string_view font, int x,int y, std::string_view msg);
 
   private:
+#if defined(RGDS)
+    int  outputOrder = std::numeric_limits<int>::max();
+    bool cacheOrder  = false;
+    int  scanOrder() const;
+#endif
     std::deque<AiAction> aiActions;
   };
 

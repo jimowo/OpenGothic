@@ -1,4 +1,28 @@
 #include "gamemusic.h"
+#if defined(RGDS)
+#include "qa.h"
+#include <limits>
+namespace Qa = Rgds::Qa;
+
+extern "C" bool rgdsMusicPriorities() {
+  static const bool indexed = Qa::enabled("priority");
+  return indexed;
+  }
+
+// Only the pointer array and optional priority metadata grow. Heap ordering,
+// event payloads, free blocks, synthesis and audio buffer size are unchanged.
+extern "C" size_t rgdsMusicCapacity(size_t capacity, size_t fallback) {
+  static const bool grow = Qa::enabled("growth");
+#if defined(RGDS_QA)
+  const size_t stride = sizeof(void*) + (rgdsMusicPriorities() ? sizeof(uint64_t) : 0);
+  Qa::musicCopies.fetch_add(Qa::Us(capacity*stride),std::memory_order_relaxed);
+  Qa::musicGrows.fetch_add(1,std::memory_order_relaxed);
+#endif
+  if(grow && capacity && capacity<=std::numeric_limits<size_t>::max()/2)
+    return capacity*2;
+  return fallback;
+  }
+#endif
 #include "gothic.h"
 
 #include <Tempest/Sound>
@@ -316,7 +340,15 @@ struct GameMusic::GothicKitMusicProvider : GameMusic::MusicProvider {
       return;
       }
     updateTheme();
+#if defined(RGDS_QA)
+    const auto before = Qa::micros();
+#endif
     DmPerformance_renderPcm(performance, out, n * 2, DmRenderOptions(DmRender_SHORT | DmRender_STEREO));
+#if defined(RGDS_QA)
+    const auto elapsed = Qa::micros()-before;
+    auto peak = Qa::musicPeak.load(std::memory_order_relaxed);
+    while(elapsed>peak && !Qa::musicPeak.compare_exchange_weak(peak,elapsed,std::memory_order_relaxed)) {}
+#endif
     }
 
   MusicSegment loadSegment(zenkit::IMusicTheme theme, Tags tags) override {

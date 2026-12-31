@@ -35,6 +35,11 @@ vec3 skyIrradiance(vec3 n);
 #endif
 
 layout(location = 0) out vec4 outColor;
+#if defined(QA_STASH)
+layout(binding = 4) uniform sampler2D opaqueDepth;
+layout(location = 1) out vec4 outOpaque;
+layout(location = 2) out float outDepth;
+#endif
 
 vec2 uv = gl_FragCoord.xy*scene.screenResInv;
 
@@ -115,6 +120,10 @@ void main() {
 #endif
 
   outColor = vec4(color, 1);
+#if defined(QA_STASH)
+  outOpaque = outColor;
+  outDepth = texelFetch(opaqueDepth,fragCoord,0).x;
+#endif
   // outColor = vec4(vec3(ao), 0);
   // outColor = vec4(linear, 0);
   // outColor = vec4(srgbEncode(linear), 0);

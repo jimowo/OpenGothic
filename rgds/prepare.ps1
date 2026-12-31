@@ -103,7 +103,46 @@ if ($Device) {
   }
 }
 
-$repo = '../lib/Tempest'
-$file = "$PSScriptRoot/port/tempest.patch"
-git -C $repo apply --reverse --check $file 2>$null
-if ($LASTEXITCODE) { RunTool git -C $repo apply $file }
+function Install-PortPatch([string]$Repo, [string]$File, [string]$Previous) {
+  git -C $Repo apply --reverse --check $File 2>$null
+  if (!$LASTEXITCODE) { return }
+  git -C $Repo apply --check $File 2>$null
+  if (!$LASTEXITCODE) {
+    RunTool git -C $Repo apply $File
+    return
+  }
+
+  if (!$Previous) {
+    throw "Unexpected local changes in $Repo. Preserve them and apply $File to a clean checkout."
+  }
+
+  # Upgrade an exact da6b421 checkout only. Generate the transition against
+  # a temporary index so failure cannot unpatch or stage the user's tree.
+  $dir = New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+  $savedIndex = $env:GIT_INDEX_FILE
+  $delta = Join-Path $dir.FullName "upgrade.patch"
+  $index = Join-Path $dir.FullName "index"
+  try {
+    git -C $Repo diff --cached --quiet --ignore-submodules
+    if ($LASTEXITCODE) { throw "Unexpected staged changes in $Repo" }
+    RunTool git -C $Repo diff --ignore-submodules --abbrev=7 "--output=$delta"
+    if ((Get-FileHash $delta).Hash -ne $Previous) {
+      throw "Unexpected local changes in $Repo. Preserve them and apply $File to a clean checkout."
+    }
+    $env:GIT_INDEX_FILE = $index
+    RunTool git -C $Repo read-tree HEAD
+    RunTool git -C $Repo apply --cached $File
+    RunTool git -C $Repo diff -R --ignore-submodules "--output=$delta"
+    $env:GIT_INDEX_FILE = $savedIndex
+    RunTool git -C $Repo apply --check $delta
+    RunTool git -C $Repo apply $delta
+  } finally {
+    $env:GIT_INDEX_FILE = $savedIndex
+    foreach ($path in $delta, $index, "$index.lock", $dir.FullName) {
+      if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+  }
+}
+
+Install-PortPatch '../lib/Tempest' "$PSScriptRoot/port/tempest.patch" 'E8E829E2F287B2FF3C89B5770B917F37DF2F27E97864ED90D0E04C346DCDD12A'
+Install-PortPatch '../lib/dmusic' "$PSScriptRoot/port/dmusic.patch" ''

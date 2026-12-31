@@ -26,6 +26,13 @@ class PhysicVbo : public btTriangleIndexVertexArray {
     auto                    sectorName(size_t segment) const -> const char*;
     bool                    useQuantization() const;
     bool                    isEmpty() const;
+#if defined(RGDS)
+    void triangle(btVector3* dst, int part, int index) const {
+      const auto off = segments[size_t(part)].off+size_t(index)*3;
+      for(size_t i=0; i<3; ++i)
+        dst[i] = vert[id[off+i]];
+      }
+#endif
 
     void                    adjustMesh();
 

@@ -120,6 +120,10 @@ void Shaders::compileShaders() noexcept {
   patch     = computeShader("patch.comp.sprv");
 
   stash     = postEffect("stash");
+#if defined(RGDS)
+  qaSky     = postEffect("qa_sky");
+  qaAmbient = ambientLightShader("qa_ambient");
+#endif
 
 #ifndef RGDS
   clusterInit         = computeShader("cluster_init.comp.sprv");
@@ -552,12 +556,16 @@ const RenderPipeline* Shaders::materialPipeline(const Material& mat, DrawCommand
     t = DrawCommands::Movable;
     }
 
-  if(pt!=PipelineType::T_Main && !mat.isSolid()) {
-    return nullptr;
+  bool mainPass = pt==PipelineType::T_Main;
+#if defined(RGDS)
+  if(pt==T_Clip || pt==T_Shift || pt==T_Edge) {
+    if(t!=DrawCommands::Landscape || mat.alpha!=Material::Water || bl || !Resources::device().properties().tesselationShader)
+      return nullptr;
+    mainPass = true;
     }
-  if(pt!=PipelineType::T_Main && mat.alpha==Material::Water) {
+#endif
+  if(!mainPass && (!mat.isSolid() || mat.alpha==Material::Water))
     return nullptr;
-    }
 
   const auto alpha   = (mat.isGhost ? Material::Ghost : mat.alpha);
   const bool trivial = (!mat.hasUvAnimation() && alpha==Material::Solid && t==DrawCommands::Landscape);
@@ -701,6 +709,17 @@ const RenderPipeline* Shaders::materialPipeline(const Material& mat, DrawCommand
       typeVs = typeVsV;
       typeFs = typeFsV;
       break;
+#if defined(RGDS)
+    case T_Early:
+    case T_EarlyRows:
+    case T_Rows:
+    case T_RowsPlain:
+    case T_Plain:
+    case T_Simple:
+    case T_Shift:
+    case T_Clip:
+    case T_Edge:
+#endif
     case T_Main:
       typeVs = typeVsM;
       typeFs = typeFsM;
@@ -724,7 +743,17 @@ const RenderPipeline* Shaders::materialPipeline(const Material& mat, DrawCommand
   if(mat.isTesselated() && device.properties().tesselationShader && t==DrawCommands::Landscape && true) {
     auto shVs = GothicShader::get(string_frm("main_", vsTok, typeVs, bindless, ".vert.sprv"));
     auto shTc = GothicShader::get(string_frm("main_", vsTok, typeVs, bindless, ".tesc.sprv"));
+#if defined(RGDS)
+    if(pt==T_Clip || pt==T_Shift)
+      shTc = GothicShader::get("qa_clip.tesc.sprv");
+    if(pt==T_Edge)
+      shTc = GothicShader::get("qa_edge.tesc.sprv");
+#endif
     auto shTe = GothicShader::get(string_frm("main_", vsTok, typeVs, bindless, ".tese.sprv"));
+#if defined(RGDS)
+    if(pt==T_Shift || (pt==T_Edge && Rgds::Qa::enabled("shift")))
+      shTe = GothicShader::get("qa_shift.tese.sprv");
+#endif
     auto shFs = GothicShader::get(string_frm("main_", fsTok, typeFs, bindless, ".frag.sprv"));
 
     auto vs = device.shader(shVs.data,shVs.len);
@@ -744,6 +773,18 @@ const RenderPipeline* Shaders::materialPipeline(const Material& mat, DrawCommand
   else if(t!=DrawCommands::Pfx) {
     auto shVs = GothicShader::get(string_frm("main_", vsTok, typeVs, bindless, ".vert.sprv"));
     auto shFs = GothicShader::get(string_frm("main_", fsTok, typeFs, bindless, ".frag.sprv"));
+#if defined(RGDS)
+    if(pt==T_Rows || pt==T_RowsPlain || pt==T_EarlyRows)
+      shVs = GothicShader::get(string_frm("qa_rows_",vsTok,".vert.sprv"));
+    if(pt==T_Plain || pt==T_RowsPlain)
+      shFs = GothicShader::get(string_frm("qa_plain_", fsTok, typeFs, ".frag.sprv"));
+    if(pt==T_Early || pt==T_EarlyRows)
+      shFs = GothicShader::get(string_frm("qa_early_", fsTok, typeFs, ".frag.sprv"));
+#if defined(RGDS_QA)
+    if(pt==T_Simple)
+      shFs = GothicShader::get("qa_simple.frag.sprv");
+#endif
+#endif
 
     auto vs = device.shader(shVs.data,shVs.len);
     auto fs = device.shader(shFs.data,shFs.len);

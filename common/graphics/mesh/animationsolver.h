@@ -89,6 +89,9 @@ class AnimationSolver final {
     void                           setSkeleton(const Skeleton* sk);
     void                           update(uint64_t tickCount);
 
+#if defined(RGDS)
+    bool                           hasOverlays() const { return !overlay.empty(); }
+#endif
     bool                           hasOverlay(const Skeleton*  sk) const;
     void                           addOverlay(const Skeleton*  sk, uint64_t time);
     void                           delOverlay(std::string_view sk);

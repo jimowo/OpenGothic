@@ -1,4 +1,8 @@
 #include "worldview.h"
+#if defined(RGDS)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 
 #include <Tempest/Application>
 
@@ -144,10 +148,26 @@ void WorldView::drawVsm(Tempest::Encoder<Tempest::CommandBuffer>& cmd) {
   }
 
 void WorldView::drawGBuffer(Tempest::Encoder<CommandBuffer>& cmd, uint8_t fId) {
+#if defined(RGDS_QA)
+  const auto start = Qa::micros();
+#endif
   visuals.drawGBuffer(cmd);
-  pfxGroup.drawGBuffer(cmd, fId);
+#if defined(RGDS)
+#if defined(RGDS_QA)
+  Qa::current.opaque += Qa::micros()-start;
+#endif
+  if(cmd.sectionCount()) {
+    // Particle draws follow both opaque material groups.
+    auto last = cmd.section(cmd.sectionCount()-1);
+    pfxGroup.drawGBuffer(last, fId);
+    } else
+#endif
+    pfxGroup.drawGBuffer(cmd, fId);
 #ifdef RGDS
-  visuals.captureDepth(cmd);
+#if defined(RGDS_QA)
+  if(Qa::current.mode!=Qa::Mode::NoDepth || Qa::current.sample<0)
+#endif
+    visuals.captureDepth(cmd);
 #endif
   }
 

@@ -1,4 +1,8 @@
 #include "gamesession.h"
+#if defined(RGDS_QA)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 #include "savegameheader.h"
 
 #include <Tempest/Log>
@@ -182,6 +186,23 @@ GameSession::GameSession(Serialize &fin) {
 
   fin.setEntry("game/camera");
   cam->load(fin,wrld->player());
+#if defined(RGDS_QA)
+  if(auto point = std::getenv("RGDS_QA_POINT")) {
+    auto* wp = wrld->findPoint(point,false);
+    auto* pl = wrld->player();
+    if(!wp || !pl)
+      throw std::runtime_error("Invalid QA viewpoint");
+    pl->attachToPoint(wp);
+    pl->setPosition(wp->groundPos);
+    if(auto dir = std::getenv("RGDS_QA_YAW"))
+      pl->setDirection(std::strtof(dir,nullptr));
+    else
+      pl->setDirection(wp->direction());
+    pl->updateTransform();
+    cam->reset(pl);
+    Log::i("QA point ",point," yaw=",pl->rotation());
+    }
+#endif
   Gothic::inst().setLoadingProgress(96);
   }
 
@@ -321,7 +342,13 @@ void GameSession::tick(uint64_t dt) {
   wrldTimePart = add%divTime;
   wrldTime.addMilis(add/divTime);
 
+#if defined(RGDS_QA)
+  const auto script = Qa::micros();
+#endif
   vm->tick(dt);
+#if defined(RGDS_QA)
+  Qa::current.script += Qa::micros()-script;
+#endif
   wrld->tick(dt);
   // std::this_thread::sleep_for(std::chrono::milliseconds(60));
 

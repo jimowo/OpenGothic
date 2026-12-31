@@ -47,7 +47,12 @@ void main() {
     Wave w = wave(shOut.pos, 0.0);
     pos          += scene.viewProject*vec4(w.offset,0);
     shOut.pos    += w.offset;
+#if defined(QA_SHIFT)
+    // The water fragment stage recomputes its own normal from shOut.pos.
+    shOut.normal  = vec3(0);
+#else
     shOut.normal  = w.normal;
+#endif
     } else {
     shOut.normal = normalize(shOut.normal);
     }

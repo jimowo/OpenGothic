@@ -1,4 +1,7 @@
 #include "resources.h"
+#if defined(RGDS)
+#include "qa.h"
+#endif
 
 #include <Tempest/MemReader>
 #include <Tempest/Pixmap>
@@ -120,7 +123,55 @@ Resources::Resources(Tempest::Device &device)
       }, this);
   }
 
+#if defined(RGDS)
+// Vfs::find walks a LIFO stack, including directories containing duplicate
+// basenames. Keep the exact traversal order and use ZenKit's own child()
+// for case folding, whitespace handling and file/directory precedence.
+void Resources::FileSystem::rebuild() {
+  directories.clear();
+  if(!Rgds::Qa::enabled("directories"))
+    return;
+  std::vector<const zenkit::VfsNode*> stack{&root()};
+  while(!stack.empty()) {
+    auto d = stack.back();
+    stack.pop_back();
+    directories.push_back(d);
+    for(auto& child:d->children())
+      if(child.type()!=zenkit::VfsNodeType::FILE)
+        stack.push_back(&child);
+    }
+  Log::i(Rgds::Qa::logPrefix, "asset directories=", directories.size());
+  }
+
+const zenkit::VfsNode* Resources::FileSystem::find(std::string_view name) const {
+#if defined(RGDS_QA)
+  const auto start = Rgds::Qa::micros();
+#endif
+  const zenkit::VfsNode* found = nullptr;
+  if(directories.empty()) {
+    found = zenkit::Vfs::find(name);
+    } else {
+    for(auto d:directories) {
+      found = d->child(name);
+      if(found!=nullptr)
+        break;
+      }
+    static const bool check = Rgds::Qa::enabled("check_directories");
+    if(check && found!=zenkit::Vfs::find(name))
+      throw std::logic_error("QA VFS lookup order changed");
+    }
+#if defined(RGDS_QA)
+  Rgds::Qa::fileReads.us += Rgds::Qa::micros()-start;
+  ++Rgds::Qa::fileReads.count;
+#endif
+  return found;
+  }
+#endif
+
 void Resources::mountVdfs(const std::vector<std::u16string>& vdfs) {
+#if defined(RGDS)
+  inst->gothicAssets.directories.clear();
+#endif
   std::vector<Archive> archives;
   for(auto& file:vdfs) {
     Archive ar;
@@ -157,9 +208,15 @@ void Resources::mountVdfs(const std::vector<std::u16string>& vdfs) {
       Log::e("unable to load archive: \"", TextCodec::toUtf8(i.name), "\", reason: ", err.what());
       }
     }
+#if defined(RGDS)
+  inst->gothicAssets.rebuild();
+#endif
   }
 
 void Resources::mountWork(const std::filesystem::path& path) {
+#if defined(RGDS)
+  inst->gothicAssets.directories.clear();
+#endif
   inst->gothicAssets.mkdir("/_work");
   inst->gothicAssets.mount_host(path, "/_work", zenkit::VfsOverwriteBehavior::NONE);
 #ifdef RGDS
@@ -188,6 +245,9 @@ void Resources::mountWork(const std::filesystem::path& path) {
       }
     }
 #endif
+#if defined(RGDS)
+  inst->gothicAssets.rebuild();
+#endif
   }
 
 void Resources::unloadAll() {
@@ -195,7 +255,10 @@ void Resources::unloadAll() {
 
   std::lock_guard musicGuard(inst->musicSync);
   std::lock_guard<std::recursive_mutex> g(inst->sync);
-  inst->gothicAssets = zenkit::Vfs();
+  inst->gothicAssets = FileSystem();
+#if defined(RGDS)
+  inst->opaqueTextures.clear();
+#endif
   inst->texCache.clear();
   inst->pixCache.clear();
   inst->aniMeshCache.clear();
@@ -346,7 +409,7 @@ const Tempest::StorageImage& Resources::fallbackImage() {
   return inst->fbImg;
   }
 
-const zenkit::Vfs& Resources::vdfsIndex() {
+const Resources::FileSystem& Resources::vdfsIndex() {
   return inst->gothicAssets;
   }
 
@@ -387,10 +450,20 @@ Tempest::Texture2d* Resources::implLoadTexture(std::string_view cname, bool forc
   if(it!=texCache.end())
     return it->second.get();
 
+#if defined(RGDS)
+  bool opaque = false;
+  static const bool inspect = Rgds::Qa::enabled("inspect") || Rgds::Qa::enabled("early");
+  auto tex = implLoadTextureUncached(cname,forceMips,inspect ? &opaque : nullptr);
+#else
   auto tex = implLoadTextureUncached(cname, forceMips);
+#endif
   if(!tex.isEmpty()) {
     std::unique_ptr<Texture2d> t{new Texture2d(std::move(tex))};
     Texture2d* ret=t.get();
+#if defined(RGDS)
+    if(opaque)
+      opaqueTextures.insert(ret);
+#endif
     texCache[std::move(name)] = std::move(t);
     return ret;
     }
@@ -398,7 +471,16 @@ Tempest::Texture2d* Resources::implLoadTexture(std::string_view cname, bool forc
   return nullptr;
   }
 
+#if defined(RGDS)
+bool Resources::qaOpaque(const Texture2d* texture) {
+  std::lock_guard<std::recursive_mutex> g(inst->sync);
+  return inst->opaqueTextures.contains(texture);
+  }
+
+Texture2d Resources::implLoadTextureUncached(std::string_view name, bool forceMips, bool* opaque) {
+#else
 Texture2d Resources::implLoadTextureUncached(std::string_view name, bool forceMips) {
+#endif
   if(name.empty())
     return Texture2d();
 
@@ -422,8 +504,27 @@ Texture2d Resources::implLoadTextureUncached(std::string_view name, bool forceMi
         // The G52 expands BC textures to RGBA. Use the original lower mip for large world materials.
         if(tex.mipmaps()>1 && std::max(tex.width(),tex.height())>=256 &&
            std::min(tex.width(),tex.height())>=8) {
-          auto rgba = tex.as_rgba8(1);
-          Pixmap pm(tex.mipmap_width(1),tex.mipmap_height(1),TextureFormat::RGBA8);
+#if defined(RGDS_QA)
+          static const bool caps = Rgds::Qa::enabled("caps");
+          static const bool source = Rgds::Qa::enabled("source_mip");
+          if(caps) {
+            ++Rgds::Qa::textures.bcFiles;
+            Rgds::Qa::textures.bcTopBytes += int64_t(tex.width())*int64_t(tex.height())*4;
+            }
+          const auto level = uint32_t(source ? 0 : 1);
+#else
+          constexpr uint32_t level = 1;
+#endif
+          auto rgba = tex.as_rgba8(level);
+          if(opaque) {
+            *opaque = !rgba.empty();
+            for(size_t i=3; i<rgba.size(); i+=4)
+              if(rgba[i]!=255) {
+                *opaque = false;
+                break;
+                }
+            }
+          Pixmap pm(tex.mipmap_width(level),tex.mipmap_height(level),TextureFormat::RGBA8);
           std::memcpy(pm.data(),rgba.data(),rgba.size());
           return dev.texture(pm,true);
           }

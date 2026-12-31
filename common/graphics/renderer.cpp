@@ -1,4 +1,8 @@
 #include "renderer.h"
+#if defined(RGDS)
+#include "qa.h"
+namespace Qa = Rgds::Qa;
+#endif
 #include <cstdlib>
 
 #include <Tempest/Color>
@@ -609,7 +613,13 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     const auto gameTime  = world!=nullptr ? world->time() : gtime(8,0);
     const auto tickCount = world!=nullptr ? world->tickCount() : uint64_t();
     draw(result, cmd, fId, *wview, *camera, gameTime, tickCount);
+#if defined(RGDS_QA)
+    static const bool keepOutput = Qa::enabled("ui");
+    if((!keepOutput && Qa::current.mode!=Qa::Mode::Ui) || settings.aaEnabled || settings.pathTraceEnabled)
+      cmd.setFramebuffer({{result, Tempest::Preserve, Tempest::Preserve}});
+#else
     cmd.setFramebuffer({{result, Tempest::Preserve, Tempest::Preserve}});
+#endif
     } else {
     cmd.setFramebuffer({{result, Vec4(), Tempest::Preserve}});
     }
@@ -674,6 +684,26 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     resetViewport(res, result.size());
     }
 
+#if defined(RGDS)
+  static auto lastSize = decltype(res){};
+  if(lastSize!=res) {
+    lastSize = res;
+#if defined(RGDS_QA)
+    Log::i("QA scene=", sceneLinear.w(), "x", sceneLinear.h(), " depth=", zbuffer.w(), "x", zbuffer.h(),
+           " output=", result.w(), "x", result.h(), " diffuse=", gbufDiffuse.w(), "x", gbufDiffuse.h(),
+           " normal=", gbufNormal.w(), "x", gbufNormal.h(), " index=", int(settings.vidResIndex),
+           " aa=", int(settings.aaEnabled), " preset=", int(Shaders::options().aaPreset), " far=", camera.zFar(),
+           " sampler=", settings.vidResIndex==0 ? "nearest" : "bilinear");
+    Log::i("QA water tesselation=", int(Resources::device().properties().tesselationShader));
+    Log::i("QA formats ", formatName(textureCast<const Texture2d&>(sceneLinear).format()), " ", formatName(zbuffer.format()), " ",
+           formatName(textureCast<const Texture2d&>(result).format()), " ", formatName(textureCast<const Texture2d&>(gbufDiffuse).format()), " ", formatName(textureCast<const Texture2d&>(gbufNormal).format()),
+           " shaders=slot+gbuffer+ambient_light+sky+tonemapping");
+#else
+    Log::i("RGDS scene=", sceneLinear.w(), "x", sceneLinear.h(), " depth=", zbuffer.w(), "x", zbuffer.h(),
+           " output=", result.w(), "x", result.h(), " far=", camera.zFar());
+#endif
+    }
+#endif
   if(requiresRtScene())
     wview.updateRtScene();
   wview.updateLights(gameTime);
@@ -720,7 +750,17 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
   buildHiZ(cmd);
   wview.visibilityPass(cmd, 1);
 #endif
+#if defined(RGDS)
+  Qa::current.water = wview.drawCommands().hasVisible(Material::Water);
+  Qa::current.ghost = wview.drawCommands().hasVisible(Material::Ghost);
+#if defined(RGDS_QA)
+  cmd.setDebugMarker("QA1");
+#endif
+#endif
   drawGBuffer(cmd, fId, wview);
+#if defined(RGDS_QA)
+  cmd.setDebugMarker("QA2");
+#endif
 
   drawShadowMap(cmd, fId, wview);
   prepareEpipolar(cmd, wview);
@@ -745,15 +785,48 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
   prepareMicrorendering(cmd, wview);
   prepareSurfels(cmd, wview);
 
-  cmd.setFramebuffer({{sceneLinear, Tempest::Discard, Tempest::Preserve}}, {zbuffer, Tempest::Readonly});
+#if defined(RGDS)
+  // A water or ghost pass samples a snapshot of the opaque scene. Only the
+  // uninterrupted path can keep the render targets resident until translucency.
+  static const bool merge = Qa::enabled("passes");
+  const bool joined = (merge || Qa::current.mode==Qa::Mode::Merge) &&
+                      !wview.drawCommands().hasVisible(Material::Water) &&
+                      !wview.drawCommands().hasVisible(Material::Ghost) && !camera.isInWater() &&
+                      !hudCallbacks[size_t(HudStage::BeforeWater)] && !hudCallbacks[size_t(HudStage::AfterWater)] &&
+                      !hudCallbacks[size_t(HudStage::AfterReflections)];
+  // Water and ghosts consume the opaque color and depth before any
+  // transparent draws. Test writing both during lighting to avoid a copy.
+  static const bool stash = Qa::enabled("stash");
+  const bool copyOpaque = (stash || Qa::current.mode==Qa::Mode::Stash) &&
+                          (Qa::current.water || Qa::current.ghost) && !settings.zCloudShadowScale &&
+                          settings.giMethod!=GiMethod::Microrendering && sky.quality==VolumetricLQ &&
+                          !hudCallbacks[size_t(HudStage::BeforeWater)];
+  Qa::current.merged = copyOpaque ? 2 : int(joined);
+  if(copyOpaque)
+    cmd.setFramebuffer({{sceneLinear, Tempest::Discard, Tempest::Preserve},
+                        {sceneOpaque, Tempest::Discard, Tempest::Preserve},
+                        {sceneDepth,  Tempest::Discard, Tempest::Preserve}}, {zbuffer, Tempest::Readonly});
+  else if(Qa::current.mode==Qa::Mode::NoAmbient || Qa::current.mode==Qa::Mode::NoSky)
+    cmd.setFramebuffer({{sceneLinear, Vec4(), Tempest::Preserve}}, {zbuffer, Tempest::Readonly});
+  else if(joined)
+    cmd.setFramebuffer({{sceneLinear, Tempest::Discard, Tempest::Preserve}}, {zbuffer, Tempest::Preserve, Tempest::Preserve});
+  else
+#endif
+    cmd.setFramebuffer({{sceneLinear, Tempest::Discard, Tempest::Preserve}}, {zbuffer, Tempest::Readonly});
 #ifndef RGDS
   drawShadowResolve(cmd, wview);
 #endif
-  drawAmbient(cmd, wview);
+#if defined(RGDS_QA)
+  if(Qa::current.mode!=Qa::Mode::NoAmbient)
+#endif
+    drawAmbient(cmd, wview);
 #ifndef RGDS
   drawLights(cmd, wview);
 #endif
-  drawSky(cmd, wview);
+#if defined(RGDS_QA)
+  if(Qa::current.mode!=Qa::Mode::NoSky)
+#endif
+    drawSky(cmd, wview);
   drawLightTreeDbg(sceneLinear, cmd, wview);
 
   if(const auto& hud = hudCallbacks[size_t(HudStage::BeforeWater)]) {
@@ -762,8 +835,21 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     }
 
 #ifdef RGDS
-  const bool waterVisible = wview.drawCommands().hasVisible(Material::Water);
-  if(waterVisible || wview.drawCommands().hasVisible(Material::Ghost))
+  const bool waterVisible = Qa::current.water && Qa::current.mode!=Qa::Mode::Dry;
+  static const bool clip = Qa::enabled("clip");
+  static const bool shift = Qa::enabled("shift");
+  if(waterVisible && !camera.isInWater() && Resources::device().properties().tesselationShader) {
+    if(clip || Qa::current.mode==Qa::Mode::Clip)
+      Qa::current.waterCull = Qa::WaterCull::Clip;
+    if(shift || Qa::current.mode==Qa::Mode::Shift)
+      Qa::current.waterCull = Qa::WaterCull::Shift;
+    static const bool edge = Qa::enabled("edge");
+    static const bool watch = Qa::enabled("watch");
+    const bool dryHint = (watch || Qa::current.mode==Qa::Mode::Watch) && !Qa::wet.load(std::memory_order_relaxed);
+    if(edge || Qa::current.mode==Qa::Mode::Edge || dryHint)
+      Qa::current.waterCull = Qa::WaterCull::Depth;
+    }
+  if(!copyOpaque && (waterVisible || Qa::current.ghost))
     stashSceneAux(cmd);
   if(waterVisible)
     drawGWater(cmd, wview);
@@ -772,11 +858,23 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
   drawGWater(cmd, wview);
 #endif
 
-  cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}}, {zbuffer, Tempest::Preserve, Tempest::Preserve});
+#if defined(RGDS)
+  static const bool layer = Qa::enabled("layer");
+  const bool inWaterPass = (layer || Qa::current.mode==Qa::Mode::Layer) && Qa::independentBlend &&
+                           waterVisible && !hudCallbacks[size_t(HudStage::AfterWater)] &&
+                           !camera.isInWater() && !settings.zEnvMappingEnabled;
+  if(inWaterPass)
+    Qa::current.merged |= 4;
+  if(!joined && !inWaterPass)
+#endif
+    cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}}, {zbuffer, Tempest::Preserve, Tempest::Preserve});
   cmd.setDebugMarker("Sun&Moon");
   drawSunMoon(cmd, wview);
   cmd.setDebugMarker("Translucent");
-  wview.drawTranslucent(cmd, fId);
+#if defined(RGDS_QA)
+  if(Qa::current.mode!=Qa::Mode::NoBlend)
+#endif
+    wview.drawTranslucent(cmd, fId);
 
   //drawHashDbg(sceneLinear, cmd, wview);
   drawProbesDbg(cmd, wview);
@@ -793,8 +891,13 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
     hud(cmd);
     }
 
-  cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}});
-#ifdef RGDS
+#if defined(RGDS)
+  if(!joined)
+#endif
+    cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}});
+#if defined(RGDS_QA)
+  if(waterVisible && Qa::current.mode!=Qa::Mode::NoReflection)
+#elif defined(RGDS)
   if(waterVisible)
 #endif
     drawReflections(cmd, wview);
@@ -810,6 +913,9 @@ void Renderer::draw(Attachment& result, Encoder<CommandBuffer>& cmd, uint8_t fId
 #endif
     }
 
+#if defined(RGDS_QA)
+  cmd.setDebugMarker("QA3");
+#endif
   if(settings.aaEnabled) {
     cmd.setDebugMarker("CMAA2 & Tonemapping");
     drawCMAA2(result, cmd, wview);
@@ -1822,6 +1928,19 @@ void Renderer::drawSwr(Tempest::Encoder<Tempest::CommandBuffer>& cmd, WorldView&
 
 void Renderer::drawGBuffer(Encoder<CommandBuffer>& cmd, uint8_t fId, WorldView& view) {
   cmd.setDebugMarker("GBuffer");
+#if defined(RGDS)
+  static const size_t sections = Qa::enabled("quartet") ? 4 : Qa::enabled("duet") ? 2 : Qa::enabled("single") ? 1 : 0;
+  static const bool retain = Qa::enabled("retain");
+  static const bool stable = Qa::enabled("stable");
+  // Most index rebuilds also change a draw range. In that case avoid
+  // constructing and storing a signature. Two fresh one-shot lists clear
+  // the old key. On a hit, still require a full command/resource match.
+  static const bool trio = Qa::enabled("trio");
+  const bool cache = retain || (stable && Qa::current.hit!=0);
+  const bool extra = cache || (trio && !Qa::current.hit);
+  if(sections)
+    cmd.requestSections(extra && sections==2 && Qa::current.mode==Qa::Mode::Base ? 3 : sections);
+#endif
   cmd.setFramebuffer({{gbufDiffuse, Tempest::Vec4(), Tempest::Preserve},
                       {gbufNormal,  Tempest::Vec4(), Tempest::Preserve}},
 #ifdef RGDS
@@ -1844,7 +1963,20 @@ void Renderer::drawGWater(Encoder<CommandBuffer>& cmd, WorldView& view) {
   // cmd.setFramebuffer({{sceneLinear, Tempest::Preserve, Tempest::Preserve}},
   //                    {zbuffer, Tempest::Preserve, Tempest::Preserve});
   cmd.setDebugMarker("GWater");
-  view.drawWater(cmd);
+#if defined(RGDS)
+  if(Qa::current.waterCull==Qa::WaterCull::Depth)
+    cmd.setBinding(14,sceneDepth,Sampler::nearest(ClampMode::ClampToEdge));
+  static const bool watch = Qa::enabled("watch");
+  const bool observe = watch || Qa::current.mode==Qa::Mode::Watch;
+  if(observe)
+    cmd.setDebugMarker("QAW+");
+  if(Qa::current.mode!=Qa::Mode::NoWave)
+#endif
+    view.drawWater(cmd);
+#if defined(RGDS)
+  if(observe)
+    cmd.setDebugMarker("QAW-");
+#endif
   }
 
 void Renderer::drawReflections(Encoder<CommandBuffer>& cmd, const WorldView& wview) {
@@ -2008,7 +2140,12 @@ void Renderer::drawSky(Encoder<CommandBuffer>& cmd, const WorldView& wview) {
   cmd.setBinding(8, *wview.sky().cloudsNight().lay[0], Sampler::trillinear());
   cmd.setBinding(9, *wview.sky().cloudsNight().lay[1], Sampler::trillinear());
 #endif
-  cmd.setPipeline(skyShader);
+#if defined(RGDS)
+  if(Qa::current.merged==2)
+    cmd.setPipeline(shaders.qaSky);
+  else
+#endif
+    cmd.setPipeline(skyShader);
   cmd.draw(nullptr, 0, 3);
   }
 
@@ -3055,7 +3192,13 @@ void Renderer::drawAmbient(Encoder<CommandBuffer>& cmd, const WorldView& view) {
     }
   else {
     cmd.setBinding(3, sky.irradianceLut);
-    cmd.setPipeline(shaders.ambientLight);
+#if defined(RGDS)
+    if(Qa::current.merged==2) {
+      cmd.setBinding(4,zbuffer,Sampler::nearest());
+      cmd.setPipeline(shaders.qaAmbient);
+      } else
+#endif
+      cmd.setPipeline(shaders.ambientLight);
     }
   cmd.draw(nullptr, 0, 3);
   }

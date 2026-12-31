@@ -114,7 +114,11 @@ struct Varyings {
 layout(binding = L_Scene,    std140) uniform UboScene     { SceneDesc scene;       };
 
 #if (MESH_TYPE!=T_PFX)
+#if defined(QA_ROWS)
+layout(binding = L_Instance, std430) readonly buffer Mem  { uvec4   rows[]; };
+#else
 layout(binding = L_Instance, std430) readonly buffer Mem  { uint    instanceMem[]; };
+#endif
 layout(binding = L_Payload,  std430) readonly buffer Pbo  { uvec4   payload[];     };
 layout(binding = L_Bucket,   std140) readonly buffer Bbo  { Bucket  bucket[];      };
 #endif
@@ -151,6 +155,39 @@ layout(binding = L_VsmLights,  std430) readonly buffer Lights      { LightSource
 #endif
 
 #if (MESH_TYPE!=T_PFX)
+#if defined(QA_ROWS)
+mat4 pullMatrix(uint i) {
+  i *= 4;
+  return mat4(uintBitsToFloat(rows[i]), uintBitsToFloat(rows[i+1]),
+              uintBitsToFloat(rows[i+2]), uintBitsToFloat(rows[i+3]));
+  }
+
+Instance pullInstance(uint i) {
+  i *= 4;
+  vec4 a = uintBitsToFloat(rows[i]);
+  vec4 b = uintBitsToFloat(rows[i+1]);
+  vec4 c = uintBitsToFloat(rows[i+2]);
+  uvec4 d = rows[i+3];
+  Instance ret;
+  ret.mat[0] = a.xyz;
+  ret.mat[1] = vec3(a.w,b.xy);
+  ret.mat[2] = vec3(b.zw,c.x);
+  ret.mat[3] = c.yzw;
+  ret.fatness = uintBitsToFloat(d.x);
+  ret.animPtr = d.y;
+  return ret;
+  }
+
+MorphDesc pullMorphDesc(uint i) {
+  uvec4 d = rows[i];
+  MorphDesc ret;
+  ret.indexOffset = d.x;
+  ret.sample0 = d.y;
+  ret.sample1 = d.z;
+  ret.alpha16_intensity16 = d.w;
+  return ret;
+  }
+#else
 mat4 pullMatrix(uint i) {
   i *= 16;
   mat4 ret;
@@ -202,6 +239,8 @@ MorphDesc pullMorphDesc(uint i) {
   ret.alpha16_intensity16 = instanceMem[i+3];
   return ret;
   }
+
+#endif
 
 vec3 pullPosition(uint instanceId) {
 #if defined(LVL_OBJECT)

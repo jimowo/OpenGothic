@@ -7,10 +7,16 @@
 #include "virtual_shadow/vsm_common.glsl"
 #endif
 
+#if defined(QA_EARLY)
+// All levels are opaque. ATEST remains enabled, but cannot reject a texel.
+layout(early_fragment_tests) in;
+#endif
+
 #include "materials_common.glsl"
 #include "water/gerstner_wave.glsl"
 #include "lighting/shadow_sampling.glsl"
 #include "lighting/tonemapping.glsl"
+
 
 #if defined(MAT_VARYINGS)
 layout(location = 0) in flat uint bucketId;

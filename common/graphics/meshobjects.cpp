@@ -1,4 +1,7 @@
 #include "meshobjects.h"
+#if defined(RGDS)
+#include "qa.h"
+#endif
 
 #include <Tempest/Log>
 
@@ -56,8 +59,24 @@ void MeshObjects::Mesh::setSkeleton(const Skeleton *sk) {
   }
 
 void MeshObjects::Mesh::setPose(const Tempest::Matrix4x4& obj, const Pose &p) {
-  if(anim!=nullptr)
+  if(anim!=nullptr) {
+#if defined(RGDS)
+    // Changing an object's placement may call setPose before animation
+    // evaluation. Only reuse a palette from this same, unchanged Pose.
+    static const bool reuse = Rgds::Qa::enabled("palette");
+    if(!reuse || lastPalette!=p.paletteId() || lastVersion!=p.revision()) {
+      lastPalette = p.paletteId();
+      lastVersion = p.revision();
+      anim->set(p.transform());
+      } else {
+      static const bool check = Rgds::Qa::enabled("check_palette");
+      if(check)
+        anim->checkPose(p.transform());
+      }
+#else
     anim->set(p.transform());
+#endif
+    }
   implSetObjMatrix(obj,p.transform());
   }
 
@@ -178,6 +197,10 @@ MeshObjects::Mesh &MeshObjects::Mesh::operator =(MeshObjects::Mesh &&other) {
   std::swap(sub,      other.sub);
   std::swap(subCount, other.subCount);
   std::swap(anim,     other.anim);
+#if defined(RGDS)
+  std::swap(lastPalette,other.lastPalette);
+  std::swap(lastVersion,other.lastVersion);
+#endif
   std::swap(proto,    other.proto);
   std::swap(skeleton, other.skeleton);
   std::swap(binder,   other.binder);

@@ -1,5 +1,9 @@
 #include "animmesh.h"
 #include "packedmesh.h"
+#if defined(RGDS_QA)
+#include "qa.h"
+#include "qa_lod.h"
+#endif
 
 #include <Tempest/Log>
 
@@ -22,6 +26,10 @@ AnimMesh::AnimMesh(const PackedMesh& mesh)
   ibo  = Resources::ibo (mesh.indices.data(),  mesh.indices.size());
 #ifdef RGDS
   meshletIndices = PackedMesh::compactIndices(mesh.indices8);
+#if defined(RGDS_QA)
+  if(Rgds::Qa::config().freezeMs || Rgds::Qa::config().mode==Rgds::Qa::Mode::Lod)
+    coarse = Rgds::Qa::coarseMesh(mesh, meshletIndices.get());
+#endif
 #else
   ibo8 = Resources::ssbo(mesh.indices8.data(),mesh.indices8.size());
 #endif

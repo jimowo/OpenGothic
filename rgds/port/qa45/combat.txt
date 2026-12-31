@@ -1,0 +1,14 @@
+1000 inventory
+2400 inventory
+3800 right:440
+5000 save
+6400 weapon
+8400 A:520
+9900 A:740
+11400 A:780
+13000 left:1200
+15000 up:1300
+17600 weapon
+19000 load
+21000 left:500
+22900 down:500

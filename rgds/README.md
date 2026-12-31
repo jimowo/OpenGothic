@@ -1,5 +1,7 @@
 # 《哥特王朝 II 乌鸦之夜》RG DS 移植
 
+**v0.3.1** 默认原生 640×480，游戏帧率上限为 **60 FPS**，开启垂直同步。[查看转向和翻页实测](RESULTS-45FPS.md#v031-正式版实机检查)。
+
 面向普通版 RG DS 和 BananaOS 0.8.1。使用 OpenGothic 原生 ARM64 引擎，Mali-G52 Vulkan 渲染，SDL2 手柄和 ALSA 音频。启动入口为 Ports 中的 **Gothic2**。安装后刷新游戏列表即可找到。
 
 ## 操作
@@ -35,17 +37,33 @@
 
 汉化基于 [Gothic 2 NotR Localized 4.7.2024.1](https://github.com/auronen/Gothic-2-localization/releases/tag/4.7.2024.1)。构建工具按英文原文匹配译文，保留 Steam 版脚本的符号编号和字节码。字幕按语音文件名匹配，声音沿用原版。当前汉化覆盖 8916 个游戏字符串、312 个菜单字符串和全部 20826 条字幕。`port/zh_hans.tsv` 按原文补译物品、书信、配方、任务与菜单，`port/zh_subtitles.tsv` 按语音编号补译缺失的对白和咒语。旧存档里的角色名、物品说明和任务日志会匹配中文译文。游戏内的资源路径、动画名、脚本指令和语音编号保留原始字节。原版片头、制作人员视频和标题图仍使用原素材。
 
-汉化文件在掌机的 `gothic2/zh` 目录中。启动时设置 `RGDS_SINGLE_SCREEN=1` 可以只用上屏显示中文。设置 `RGDS_LANG=en` 可切回英文单屏。已在集市和塔内验证旧存档、触摸对话、任务详情、背包与退出。市场实机读档后的八个 5 秒统计窗口为 29.47 至 30.00 FPS。
+汉化文件在掌机的 `gothic2/zh` 目录中。启动时设置 `RGDS_SINGLE_SCREEN=1` 可以只用上屏显示中文。设置 `RGDS_LANG=en` 可切回英文单屏。已在集市和塔内验证旧存档、触摸对话、任务详情、背包与退出。早期 30 FPS 版本的市场读档测试记录见下文。
 
 ## 文件
 
 掌机游戏目录为 `/data/roms/ports/gothic2`。引擎使用 `game/Data`、`game/_work`、`game/system` 下的正版数据。存档在 `save_slot_*.sav`，自定义设置在 `Gothic.ini`。测试使用独立的 `qa` 目录。日志在 `logs/start.log` 和 `log.txt`。
 
-默认在 320×240 渲染场景，界面保持 640×480。关闭阴影、动态点光源、体积雾、环境光遮蔽和抗锯齿，远景裁剪距离为 120 米。大尺寸压缩纹理使用低一级的原始 mipmap。要提高内部渲染分辨率，可修改本地 `Gothic.ini` 的 `[INTERNAL]` 中的 `vidResIndex`，1 对应 480×360，0 对应 640×480。
+新安装默认以 **640×480** 渲染场景、深度和界面，视距 120 米。原有的阴影、动态点光源、体积雾、环境光遮蔽和抗锯齿设置保持关闭。大尺寸压缩纹理沿用低一级的原始 mipmap。
 
-## 单屏优化版实测
+## 从旧版升级
 
-默认按 30 FPS 的节奏输出真实游戏帧。场景渲染用多个 CPU 核心筛选可见模型。转身时将物体投影到最近一次已完成的深度缓冲，并按相机位移扩大检测范围。按包围球的切线计算投影边界，完整覆盖的区域用 8×8 深度块检测，边缘块按实际覆盖像素检查。天空查找表分帧更新，天空着色器用近似角度计算减少运算。远处角色降低骨骼姿态更新频率，视野外的远距离闲置角色分批处理。Vulkan 描述符按帧复用，日光和环境光在同一轮计算。可见网格按材质合并为索引绘制，跳过填充三角形，让 GPU 复用共享顶点。可见列表相同时复用上次使用该帧缓冲区的索引，列表增长时按容量分档扩容。设置 `RGDS_UNCAPPED=1` 可以测量无帧率限制的性能。
+1. 退出游戏，备份 `gothic2/Gothic2Notr`、`Gothic2.sh`、`gothic2/Gothic.ini` 和存档。若已安装 v0.2.0 或 v0.3.0 的完整中文数据，只需用新版同名文件替换程序和启动脚本。保留 `game`、`zh` 和存档。
+2. 已有 `Gothic.ini` 时启动器保留用户设置。想用原生分辨率，请确认游戏目录下 `Gothic.ini` 的 `[INTERNAL]` 段为 `vidResIndex=0`。索引 1、2 仍可选 480×360、320×240。
+3. 从 **Ports → Gothic2** 启动。主菜单右下角应显示 `OpenGothic RG DS v0.3.1`。在游戏中按 Select + Start 可返回系统。
+
+## 正式版性能
+
+正式版保留此前快测的 53 项设置、三组渲染资源和两个在途帧槽。上屏优先通过 PRIME 输出，导入失败时改用 CPU 复制。两条路径均在垂直消隐时切换完整画面。可在 `logs/start.log` 中核对 `RGDS limit=60 vsync=on`。`RGDS_UNCAPPED=1` 仅用于性能诊断。
+
+[实机转向短测](RESULTS-45FPS.md#市场转向)中，缓存预热后在市场用方向键和右摇杆连续转向，实际翻页平均 52.83 FPS，最长间隔 33.46 ms。高负载下偶尔会重复一帧。86 次刷新内的逐行抽样和 11 张完整画面中未见横向撕裂，未用高速相机拍摄实体屏幕。塔内独立 QA 短测为 60.00 FPS。长时间温度与待机唤醒仍待验证。
+
+此前的[三路线快测](RESULTS-45FPS.md#原生双屏单轮结果)使用独立 QA 构建。原生 640×480、双屏、120 米视距、解除限帧时，市场、赛达斯塔和矿坑谷分别为 58.32、67.65、88.11 FPS。另测市场 45 FPS 限速，4,050 个有效帧全部翻页。按[复测步骤](port/qa45/README.md#本轮快测配置)使用 `build.ps1 -QA45` 构建，测试程序不写入 `stage` 或正式配置与存档。
+
+## 旧版单屏优化实测
+
+以下是升级前 320×240、30 FPS 版本的历史记录。
+
+场景渲染用多个 CPU 核心筛选可见模型。转身时将物体投影到最近一次已完成的深度缓冲，并按相机位移扩大检测范围。按包围球的切线计算投影边界，完整覆盖的区域用 8×8 深度块检测，边缘块按实际覆盖像素检查。天空查找表分帧更新，天空着色器用近似角度计算减少运算。远处角色降低骨骼姿态更新频率，视野外的远距离闲置角色分批处理。Vulkan 描述符按帧复用，日光和环境光在同一轮计算。可见网格按材质合并为索引绘制，跳过填充三角形，让 GPU 复用共享顶点。可见列表相同时复用上次使用该帧缓冲区的索引，列表增长时按容量分档扩容。设置 `RGDS_UNCAPPED=1` 可以测量无帧率限制的性能。
 
 游戏使用三组渲染缓冲区，给 GPU 留出处理快速转身的时间。引擎根据最近几帧的 CPU 耗时调整输出方式。平均耗时低于 21 毫秒时，主线程等待并输出画面。负载较高时，独立线程负责输出，主线程提前约 6 毫秒轮询输入并准备下一帧。相对双缓冲，额外排队的一帧可能增加约 33 毫秒的输入延迟，尚未测量按键到屏幕变化的实际延迟。
 
@@ -82,7 +100,6 @@ RG DS 渲染路径先在 CPU 上筛选可见物体，再按材质提交绘制命
 在 Windows x64 上安装 PowerShell 7、Git、Python 3.12（含 pip）和 OpenSSH。使用正版 Steam 英文版《哥特王朝 II 黄金版》，掌机上安装 Peel3DS 并配置 SSH 密钥。以下示例使用 BananaOS 0.8.1、内核 7.2.7-banana，运行前请替换设备地址和游戏路径。
 
 ```powershell
-git clone --branch rgds --single-branch https://github.com/jimowo/OpenGothic.git
 cd OpenGothic/rgds
 $device = 'root@192.168.10.61'
 $game = 'D:/SteamLibrary/steamapps/common/Gothic II'
@@ -91,7 +108,9 @@ pwsh -File build.ps1 -Chinese -Game $game
 pwsh -File deploy.ps1 -Device $device -Game $game -InstallData
 ```
 
-`prepare.ps1` 初始化引擎子模块，给 Tempest 应用 `port/tempest.patch`，校验并下载 Vulkan 头文件、glslang 16.7.0 和 ARM64 ALSA 依赖。指定 `-Device` 时会在仓库同级的 `rgds-sdk` 中补齐 Zig 0.13.0、CMake 3.31.6、Ninja 1.11.1.4、SDL2 与 libdrm 头文件，并通过 SCP 从掌机读取 SDL2、libdrm 和 Peel3DS 的 Vulkan 链接库。已有完整 SDK 时可省略准备步骤的 `-Device`。自定义 SDK 或 Python 路径时，在准备和构建命令中使用相同的 `-Sdk` 或 `-Python`。
+`prepare.ps1` 初始化引擎子模块，应用 `port/tempest.patch` 和 `port/dmusic.patch`，校验并下载 Vulkan 头文件、glslang 16.7.0 和 ARM64 ALSA 依赖。指定 `-Device` 时会在仓库同级的 `rgds-sdk` 中补齐 Zig 0.13.0、CMake 3.31.6、Ninja 1.11.1.4、SDL2 与 libdrm 头文件，并通过 SCP 从掌机读取 SDL2、libdrm 和 Peel3DS 的 Vulkan 链接库。已有完整 SDK 时可省略准备步骤的 `-Device`。自定义 SDK 或 Python 路径时，在准备和构建命令中使用相同的 `-Sdk` 或 `-Python`。
+
+默认构建使用 `build/native45`，将正式程序和启动器放入 `stage`。`-QA45` 只生成 `build/qa45/Gothic2Notr-qa`。
 
 `-Chinese` 会安装 Pillow 11.3.0，校验指定版本的汉化包，并在构建时从本地正版游戏提取界面素材，生成中文字体图集及脚本至 `stage/gothic2/zh`。部署时自动复制这六个文件。
 
